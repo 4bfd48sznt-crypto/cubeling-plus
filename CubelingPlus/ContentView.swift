@@ -18,6 +18,13 @@ struct ContentView: View {
     @StateObject private var store = StructureStore()
     @State private var tab: ViewTab = .scene3D
     @State private var isometricRequest = 0
+    @State private var sectionCameraRequest = 0
+    @State private var showSaveCardSheet = false
+    @State private var editingCard: SavedCard?
+    @State private var cardNameText = ""
+    @State private var cardNoteText = ""
+    @State private var pendingOpenCard: SavedCard?
+    @State private var pendingDeleteCard: SavedCard?
     @State private var showPanel = true
     @State private var showClearConfirm = false
     @State private var pendingDeleteObjectID: UUID?
@@ -126,6 +133,100 @@ struct ContentView: View {
                 PhotoGenerateSheet(store: store, image: pickedImage)
             }
         }
+        .sheet(isPresented: $showSaveCardSheet) {
+            cardEditSheet(title: "保存题卡", saveTitle: "保存") {
+                tab = .scene3D
+                store.beginSaveCard(name: cardNameText, note: cardNoteText)
+            }
+        }
+        .sheet(item: $editingCard) { savedCard in
+            cardEditSheet(title: "改名/备注", saveTitle: "保存修改") {
+                store.renameCard(id: savedCard.id, name: cardNameText, note: cardNoteText)
+            }
+        }
+        .confirmationDialog("打开题卡「\(pendingOpenCard?.name ?? "")」？将替换当前立体（可撤销）",
+                            isPresented: Binding(get: { pendingOpenCard != nil },
+                                                 set: { if !$0 { pendingOpenCard = nil } }),
+                            titleVisibility: .visible) {
+            Button("打开") {
+                if let savedCard = pendingOpenCard {
+                    tab = .scene3D
+                    withAnimation(.spring(response: 0.4, dampingFraction: 0.85)) {
+                        store.openCard(savedCard)
+                    }
+                    Haptics.success()
+                }
+                pendingOpenCard = nil
+            }
+            Button("取消", role: .cancel) { pendingOpenCard = nil }
+        }
+        .confirmationDialog("删除题卡「\(pendingDeleteCard?.name ?? "")」？",
+                            isPresented: Binding(get: { pendingDeleteCard != nil },
+                                                 set: { if !$0 { pendingDeleteCard = nil } }),
+                            titleVisibility: .visible) {
+            Button("删除", role: .destructive) {
+                if let savedCard = pendingDeleteCard {
+                    withAnimation(.spring(response: 0.4, dampingFraction: 0.85)) {
+                        store.deleteCard(id: savedCard.id)
+                    }
+                }
+                pendingDeleteCard = nil
+            }
+            Button("取消", role: .cancel) { pendingDeleteCard = nil }
+        }
+    }
+
+    /// 题卡保存/改名表单（有明确取消/保存，防误触）
+    private func cardEditSheet(title: String, saveTitle: String,
+                               onSave: @escaping () -> Void) -> some View {
+        NavigationView {
+            ScrollView {
+                VStack(spacing: 16) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("题卡名称").font(.subheadline.weight(.semibold))
+                        TextField("如：2024国考截面题", text: $cardNameText)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(minHeight: 48)
+                    }
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("来源/备注（可选）").font(.subheadline.weight(.semibold))
+                        TextField("如：粉笔模考第3题，截面为六边形", text: $cardNoteText)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(minHeight: 48)
+                    }
+                    Text("保存内容：全部对象（含曲面体）、截面状态与当前相机视角。打开题卡时一并恢复。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Button {
+                        onSave()
+                        showSaveCardSheet = false
+                        editingCard = nil
+                    } label: {
+                        Label(saveTitle, systemImage: "checkmark.circle.fill")
+                            .font(.headline)
+                            .frame(maxWidth: .infinity, minHeight: 54)
+                    }
+                    .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 17, style: .continuous))
+                    .foregroundStyle(.white)
+                    .buttonStyle(PressableStyle())
+                    .disabled(cardNameText.trimmingCharacters(in: .whitespaces).isEmpty)
+                    .opacity(cardNameText.trimmingCharacters(in: .whitespaces).isEmpty ? 0.45 : 1)
+                }
+                .padding(20)
+            }
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") {
+                        showSaveCardSheet = false
+                        editingCard = nil
+                    }
+                }
+            }
+        }
+        .navigationViewStyle(.stack)
     }
 
     // MARK: 主区域
@@ -137,7 +238,8 @@ struct ContentView: View {
                 Group {
                     switch tab {
                     case .scene3D:
-                        CubeSceneView(store: store, isometricRequest: isometricRequest)
+                        CubeSceneView(store: store, isometricRequest: isometricRequest,
+                                      sectionCameraRequest: sectionCameraRequest)
                     case .plan:
                         PlanView(store: store)
                     case .ortho:
@@ -192,6 +294,22 @@ struct ContentView: View {
                 }
                 .animation(.spring(response: 0.3, dampingFraction: 0.6),
                            value: store.pickedPoints.count)
+            }
+            if store.sectionKind != .off {
+                Button {
+                    withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+                        store.clearSection()
+                    }
+                    Haptics.tap()
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.title3)
+                        .foregroundStyle(Color(red: 1, green: 0.32, blue: 0.05))
+                        .frame(width: 44, height: 44)
+                }
+                .buttonStyle(PressableStyle())
+                .accessibilityLabel("清除截面")
+                .transition(.scale.combined(with: .opacity))
             }
         }
         .padding(.horizontal, 14)
@@ -260,6 +378,12 @@ struct ContentView: View {
             .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08)))
 
             if tab == .scene3D {
+                if store.currentPlane != nil {
+                    toolbarButton(icon: "rectangle.on.rectangle.angled", label: "正对截面视角") {
+                        sectionCameraRequest += 1
+                    }
+                    .transition(.scale.combined(with: .opacity))
+                }
                 toolbarButton(icon: "view.3d", label: "等轴测视角") {
                     isometricRequest += 1
                 }
@@ -309,17 +433,32 @@ struct ContentView: View {
                     .accessibilityLabel("关闭面板")
                 }
 
+                if store.assemblyActive {
+                    assemblyCard
+                        .transition(.opacity.combined(with: .move(edge: .top)))
+                    Text("演示期间编辑已暂停（防误触），可旋转/缩放相机观看；退出演示后恢复编辑与截面显示。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
                 modeCard
                 objectsCard
+                assemblyEntryCard
                 if store.selectedObject != nil {
                     transformCard
                         .transition(.opacity.combined(with: .move(edge: .top)))
                 }
+                if store.selectedObject?.isCurved == true {
+                    curvedParamCard
+                        .transition(.opacity.combined(with: .move(edge: .top)))
+                }
                 sectionCard
                 paletteCard
+                curvedLibraryCard
                 libraryCard
                 photoCard
+                cardsCard
                 structureCard
+                }
             }
             .padding(16)
             .animation(.spring(response: 0.4, dampingFraction: 0.88), value: store.objects.count)
@@ -422,7 +561,7 @@ struct ContentView: View {
                 objectRow(object)
             }
             if store.overlapPairCount > 0 {
-                Label("有 \(store.overlapPairCount) 对方块重叠（估算），拼合时留意",
+                Label("有 \(store.overlapPairCount) 处物体重叠（包围体估算），拼合时留意",
                       systemImage: "exclamationmark.triangle.fill")
                     .font(.caption.weight(.medium))
                     .foregroundStyle(.orange)
@@ -455,7 +594,7 @@ struct ContentView: View {
             VStack(alignment: .leading, spacing: 1) {
                 Text(object.name)
                     .font(.subheadline.weight(isSelected ? .semibold : .regular))
-                Text("\(object.blocks.count) 块\(object.locked ? " · 已锁定" : "")")
+                Text(objectSubtitle(object))
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
@@ -514,6 +653,117 @@ struct ContentView: View {
             }
         }
         .transition(.opacity.combined(with: .move(edge: .top)))
+    }
+
+    private func objectSubtitle(_ object: PolyObject) -> String {
+        let lockText = object.locked ? " · 已锁定" : ""
+        if let spec = object.curved {
+            return "\(spec.kind.rawValue) · \(spec.dimensionText)\(lockText)"
+        }
+        return "\(object.blocks.count) 块\(lockText)"
+    }
+
+    // MARK: 曲面几何体（添加 + 调尺寸）
+
+    private var curvedLibraryCard: some View {
+        card(title: "曲面几何体（截面题）", icon: "cylinder.fill") {
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 3), spacing: 8) {
+                ForEach(CurvedKind.allCases) { kind in
+                    Button {
+                        withAnimation(.spring(response: 0.4, dampingFraction: 0.85)) {
+                            store.addCurvedObject(kind: kind)
+                        }
+                        Haptics.success()
+                    } label: {
+                        VStack(spacing: 4) {
+                            Image(systemName: kind.icon)
+                                .font(.title3)
+                                .foregroundStyle(Palette.color(store.selectedColor))
+                            Text(kind.rawValue)
+                                .font(.caption.weight(.semibold))
+                            Text(kind.note)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 76)
+                        .background(Color.primary.opacity(0.05),
+                                    in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+                        .foregroundStyle(.primary)
+                    }
+                    .buttonStyle(PressableStyle())
+                }
+            }
+            Text("圆柱/球/圆台/圆环/空心管道与方块对象同级：可锁定、旋转翻转平移拼合、改色；自由截面同样生效，截面橙红填充。空心管道为真实空心，可见内壁。")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private var curvedParamCard: some View {
+        card(title: "曲面体尺寸", icon: "ruler.fill") {
+            if let object = store.selectedObject, let spec = object.curved {
+                if object.locked {
+                    Label("已锁定，先解锁再调尺寸", systemImage: "lock.fill")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.orange)
+                }
+                switch spec.kind {
+                case .cylinder:
+                    curvedSlider(object: object, title: "半径", keyPath: \.radius, range: 0.5...3)
+                    curvedSlider(object: object, title: "高度", keyPath: \.height, range: 0.8...6)
+                case .sphere:
+                    curvedSlider(object: object, title: "半径", keyPath: \.radius, range: 0.5...3)
+                case .frustum:
+                    curvedSlider(object: object, title: "下底半径", keyPath: \.radius, range: 0.5...3)
+                    curvedSlider(object: object, title: "上底半径", keyPath: \.secondaryRadius, range: 0.2...3)
+                    curvedSlider(object: object, title: "高度", keyPath: \.height, range: 0.8...6)
+                case .torus:
+                    curvedSlider(object: object, title: "环半径", keyPath: \.radius, range: 0.8...2.8)
+                    curvedSlider(object: object, title: "管半径", keyPath: \.secondaryRadius, range: 0.25...1.2)
+                case .pipe:
+                    curvedSlider(object: object, title: "外半径", keyPath: \.radius, range: 0.6...2.8)
+                    curvedSlider(object: object, title: "内半径", keyPath: \.secondaryRadius, range: 0.25...2.4)
+                    curvedSlider(object: object, title: "管长", keyPath: \.height, range: 0.8...6)
+                }
+                Text("当前：\(spec.dimensionText)。调尺寸实时生效，可撤销。")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func curvedSlider(object: PolyObject, title: String,
+                              keyPath: WritableKeyPath<CurvedSpec, Double>,
+                              range: ClosedRange<Double>) -> some View {
+        let binding = Binding<Double>(
+            get: { store.object(id: object.id)?.curved?[keyPath: keyPath] ?? range.lowerBound },
+            set: { newValue in
+                guard let current = store.object(id: object.id)?.curved else { return }
+                var spec = current
+                spec[keyPath: keyPath] = newValue
+                store.updateCurvedSpec(id: object.id, spec: spec)
+            })
+        return VStack(spacing: 2) {
+            HStack {
+                Text(title).font(.subheadline)
+                Spacer()
+                Text(String(format: "%.2f", binding.wrappedValue))
+                    .font(.subheadline.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(Color.accentColor)
+            }
+            Slider(value: binding, in: range, step: 0.05) { editing in
+                if editing {
+                    store.beginUndoableEdit()
+                    store.beginContinuousDrag()
+                } else {
+                    store.endContinuousDrag()
+                }
+            }
+            .frame(minHeight: 40)
+            .disabled(object.locked)
+            .opacity(object.locked ? 0.45 : 1)
+        }
     }
 
     // MARK: 变换（旋转/翻转/平移/任意角度）
@@ -612,8 +862,10 @@ struct ContentView: View {
             Text(label)
                 .font(.caption.weight(.bold))
                 .frame(width: 16)
-            Slider(value: binding, in: -180...180, step: 1)
-                .frame(minHeight: 36)
+            Slider(value: binding, in: -180...180, step: 1) { editing in
+                if editing { store.beginContinuousDrag() } else { store.endContinuousDrag() }
+            }
+            .frame(minHeight: 36)
             Text("\(Int(binding.wrappedValue))°")
                 .font(.caption.monospacedDigit())
                 .frame(width: 44, alignment: .trailing)
@@ -656,7 +908,7 @@ struct ContentView: View {
 
             switch store.sectionKind {
             case .off:
-                Text("三点定面：点 3 个顶点/面心任意斜截；两点定面：点 2 点后转角+平行移动找截面。后方实体保留，挡截面的方块只留框架，截面橙红填充。")
+                Text("三点定面：点 3 个顶点/面心任意斜截；两点定面：点 2 点后转角+平行移动找截面。后方实体保留，挡截面的物体只留框架，截面橙红填充；对方块与曲面体（圆柱/球/圆台/圆环/管道）都生效。删除物体时截面点同步清除。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             case .threePoint, .twoPoint:
@@ -744,6 +996,19 @@ struct ContentView: View {
                 }
                 .buttonStyle(PressableStyle())
             }
+            Button {
+                sectionCameraRequest += 1
+            } label: {
+                Label("正对截面看真实形状", systemImage: "rectangle.on.rectangle.angled")
+                    .font(.caption.weight(.semibold))
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .background(Color.accentColor.opacity(0.14),
+                                in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                    .foregroundStyle(Color.accentColor)
+            }
+            .buttonStyle(PressableStyle())
+            .disabled(store.currentPlane == nil)
+            .opacity(store.currentPlane == nil ? 0.45 : 1)
             Toggle(isOn: $store.showSectionPlane) {
                 Label("显示半透明截面平面", systemImage: "square.on.square.dashed")
                     .font(.subheadline)
@@ -766,8 +1031,11 @@ struct ContentView: View {
                     .font(.subheadline.monospacedDigit().weight(.semibold))
                     .foregroundStyle(Color(red: 1, green: 0.32, blue: 0.05))
             }
-            Slider(value: value, in: range, step: step)
-                .tint(Color(red: 1, green: 0.32, blue: 0.05))
+            Slider(value: value, in: range, step: step) { editing in
+                // 拖动中粗采样+节流同步保流畅，松手精细重算
+                if editing { store.beginContinuousDrag() } else { store.endContinuousDrag() }
+            }
+            .tint(Color(red: 1, green: 0.32, blue: 0.05))
                 .frame(minHeight: 40)
         }
     }
@@ -869,6 +1137,228 @@ struct ContentView: View {
                 .font(.caption2)
                 .foregroundStyle(.secondary)
         }
+    }
+
+
+    // MARK: 拼合动画
+
+    /// 入口卡（非演示状态）：播放/保存分散起点
+    private var assemblyEntryCard: some View {
+        card(title: "拼合动画演示", icon: "play.rectangle.fill") {
+            Button {
+                tab = .scene3D
+                withAnimation(.spring(response: 0.4, dampingFraction: 0.85)) {
+                    store.startAssemblyAnimation()
+                }
+                Haptics.success()
+            } label: {
+                Label("播放拼合动画", systemImage: "play.fill")
+                    .font(.subheadline.weight(.semibold))
+                    .frame(maxWidth: .infinity, minHeight: 50)
+                    .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+                    .foregroundStyle(.white)
+            }
+            .buttonStyle(PressableStyle())
+            .disabled(store.objects.isEmpty)
+            .opacity(store.objects.isEmpty ? 0.45 : 1)
+            HStack(spacing: 8) {
+                smallButton(icon: "pin.fill", title: store.hasCapturedStart ? "更新分散起点" : "保存分散起点") {
+                    store.captureAssemblyStart(); Haptics.tap()
+                }
+                if store.hasCapturedStart {
+                    smallButton(icon: "pin.slash.fill", title: "清除起点") {
+                        store.clearCapturedStart(); Haptics.tap()
+                    }
+                }
+            }
+            Text(store.hasCapturedStart
+                 ? "已保存手动分散起点：播放时各对象从保存位姿平滑拼到当前位姿。想换起点先摆好再点「更新分散起点」。"
+                 : "播放时各对象自动散开再连贯拼回当前位姿，默认自动播放，可拖动进度、调速度。也可以先摆好分散状态点「保存分散起点」，再拼好播放。")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    /// 演示控制卡（演示中面板只显示它，防误触且重绘便宜）
+    private var assemblyCard: some View {
+        card(title: "拼合动画", icon: "play.rectangle.fill") {
+            HStack(spacing: 12) {
+                Button {
+                    store.toggleAssemblyPlay(); Haptics.tap()
+                } label: {
+                    Image(systemName: store.assemblyPlaying ? "pause.fill" : "play.fill")
+                        .font(.title3.weight(.bold))
+                        .frame(width: 56, height: 56)
+                        .background(Color.accentColor, in: Circle())
+                        .foregroundStyle(.white)
+                        .shadow(color: Color.accentColor.opacity(0.35), radius: 10, y: 5)
+                }
+                .buttonStyle(PressableStyle())
+                .accessibilityLabel(store.assemblyPlaying ? "暂停" : "播放")
+                Button {
+                    store.restartAssembly(); Haptics.tap()
+                } label: {
+                    Image(systemName: "arrow.counterclockwise")
+                        .font(.body.weight(.semibold))
+                        .frame(width: 48, height: 48)
+                        .background(Color.primary.opacity(0.07), in: Circle())
+                        .foregroundStyle(.primary)
+                }
+                .buttonStyle(PressableStyle())
+                .accessibilityLabel("重播")
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(store.assemblyProgress >= 0.999 ? "拼合完成" : (store.assemblyPlaying ? "拼合中…" : "已暂停"))
+                        .font(.subheadline.weight(.semibold))
+                    Text("进度 \(Int(store.assemblyProgress * 100))%")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
+            // 可拖动进度条 scrub 到任意进度
+            Slider(value: Binding(get: { store.assemblyProgress },
+                                  set: { store.scrubAssembly(to: $0) }),
+                   in: 0...1)
+                .frame(minHeight: 44)
+            HStack {
+                Text("分散").font(.caption2).foregroundStyle(.secondary)
+                Spacer()
+                Text("拖动进度条可停在任意一步").font(.caption2).foregroundStyle(.secondary)
+                Spacer()
+                Text("拼合").font(.caption2).foregroundStyle(.secondary)
+            }
+            // 速度调节
+            VStack(spacing: 2) {
+                HStack {
+                    Text("播放速度").font(.subheadline)
+                    Spacer()
+                    Text(String(format: "%.2gx", store.assemblySpeed))
+                        .font(.subheadline.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(Color.accentColor)
+                }
+                Slider(value: $store.assemblySpeed, in: 0.25...2.5, step: 0.25)
+                    .frame(minHeight: 40)
+                HStack(spacing: 8) {
+                    ForEach([0.5, 1.0, 1.5, 2.0], id: \.self) { speed in
+                        Button {
+                            withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
+                                store.assemblySpeed = speed
+                            }
+                        } label: {
+                            Text(String(format: "%gx", speed))
+                                .font(.caption.weight(.semibold))
+                                .frame(maxWidth: .infinity, minHeight: 38)
+                                .background(abs(store.assemblySpeed - speed) < 0.01
+                                            ? Color.accentColor.opacity(0.18)
+                                            : Color.primary.opacity(0.06),
+                                            in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                                .foregroundStyle(abs(store.assemblySpeed - speed) < 0.01
+                                                 ? Color.accentColor : Color.primary)
+                        }
+                        .buttonStyle(PressableStyle())
+                    }
+                }
+            }
+            Button {
+                withAnimation(.spring(response: 0.4, dampingFraction: 0.85)) {
+                    store.endAssemblyAnimation()
+                }
+                Haptics.tap()
+            } label: {
+                Label("退出演示，恢复编辑", systemImage: "xmark.circle.fill")
+                    .font(.subheadline.weight(.semibold))
+                    .frame(maxWidth: .infinity, minHeight: 48)
+                    .background(Color.primary.opacity(0.07),
+                                in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+                    .foregroundStyle(.primary)
+            }
+            .buttonStyle(PressableStyle())
+        }
+    }
+
+    // MARK: 题卡（保存作品）
+
+    private var cardsCard: some View {
+        card(title: "题卡（保存作品）", icon: "rectangle.stack.fill") {
+            Button {
+                cardNameText = "题卡\(store.cards.count + 1)"
+                cardNoteText = ""
+                showSaveCardSheet = true
+            } label: {
+                Label("把当前立体存为题卡", systemImage: "plus.rectangle.on.rectangle.fill")
+                    .font(.subheadline.weight(.semibold))
+                    .frame(maxWidth: .infinity, minHeight: 48)
+                    .background(Color.accentColor.opacity(0.14),
+                                in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+                    .foregroundStyle(Color.accentColor)
+            }
+            .buttonStyle(PressableStyle())
+            .disabled(store.objects.isEmpty)
+            .opacity(store.objects.isEmpty ? 0.45 : 1)
+            if store.cards.isEmpty {
+                Text("还没有题卡。搭好立体、截好截面后存一张，下次打开连截面和视角一起恢复。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            ForEach(store.cards) { savedCard in
+                cardRow(savedCard)
+            }
+        }
+    }
+
+    private func cardRow(_ savedCard: SavedCard) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: savedCard.hasSection ? "scissors" : "cube.fill")
+                .font(.body.weight(.medium))
+                .frame(width: 40, height: 40)
+                .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .foregroundStyle(Color.accentColor)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(savedCard.name)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+                Text(cardSubtitle(savedCard))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+            Spacer()
+            Menu {
+                Button {
+                    pendingOpenCard = savedCard
+                } label: { Label("打开题卡", systemImage: "folder.fill") }
+                Button {
+                    editingCard = savedCard
+                    cardNameText = savedCard.name
+                    cardNoteText = savedCard.note
+                } label: { Label("改名/备注", systemImage: "pencil") }
+                Button(role: .destructive) {
+                    pendingDeleteCard = savedCard
+                } label: { Label("删除题卡", systemImage: "trash") }
+            } label: {
+                Image(systemName: "ellipsis.circle")
+                    .font(.body)
+                    .frame(width: 44, height: 44)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(Color.primary.opacity(0.04),
+                    in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .onTapGesture { pendingOpenCard = savedCard }
+        .transition(.opacity.combined(with: .move(edge: .top)))
+    }
+
+    private func cardSubtitle(_ savedCard: SavedCard) -> String {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "M月d日 HH:mm"
+        var parts = ["\(savedCard.objectCount) 个对象 · \(savedCard.blockCount) 块"]
+        if savedCard.hasSection { parts.append("含截面") }
+        parts.append(formatter.string(from: savedCard.createdAt))
+        if !savedCard.note.isEmpty { parts.append(savedCard.note) }
+        return parts.joined(separator: " · ")
     }
 
     // MARK: 结构
