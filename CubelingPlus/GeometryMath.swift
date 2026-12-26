@@ -38,6 +38,10 @@ struct Vec3: Codable, Hashable, Equatable {
         return self * c + k.cross(self) * s + k * (k.dot(self) * (1 - c))
     }
     var scn: SCNVector3 { SCNVector3(Float(x), Float(y), Float(z)) }
+    /// 线性插值（拼合动画位移用）
+    func lerped(to other: Vec3, t: Double) -> Vec3 {
+        self + (other - self) * t
+    }
 }
 
 /// 3x3 旋转矩阵，按列存储：c0/c1/c2 是局部 X/Y/Z 轴在世界坐标中的方向
@@ -100,6 +104,38 @@ struct Quat {
         Quat(axis: .unitY, degrees: e.y)
             .multiplied(by: Quat(axis: .unitX, degrees: e.x))
             .multiplied(by: Quat(axis: .unitZ, degrees: e.z))
+    }
+
+    var normalized: Quat {
+        let length = sqrt(w * w + x * x + y * y + z * z)
+        guard length > 1e-12 else { return Quat(w: 1, x: 0, y: 0, z: 0) }
+        return Quat(w: w / length, x: x / length, y: y / length, z: z / length)
+    }
+
+    /// 球面线性插值（拼合动画姿态过渡，连贯无跳变）
+    func slerped(to other: Quat, t: Double) -> Quat {
+        let a = normalized
+        var b = other.normalized
+        var dot = a.w * b.w + a.x * b.x + a.y * b.y + a.z * b.z
+        if dot < 0 {
+            b = Quat(w: -b.w, x: -b.x, y: -b.y, z: -b.z)
+            dot = -dot
+        }
+        let clampedT = min(1, max(0, t))
+        if dot > 0.9995 {
+            return Quat(w: a.w + (b.w - a.w) * clampedT,
+                        x: a.x + (b.x - a.x) * clampedT,
+                        y: a.y + (b.y - a.y) * clampedT,
+                        z: a.z + (b.z - a.z) * clampedT).normalized
+        }
+        let theta = acos(min(1, max(-1, dot)))
+        let sinTheta = sin(theta)
+        let wa = sin((1 - clampedT) * theta) / sinTheta
+        let wb = sin(clampedT * theta) / sinTheta
+        return Quat(w: a.w * wa + b.w * wb,
+                    x: a.x * wa + b.x * wb,
+                    y: a.y * wa + b.y * wb,
+                    z: a.z * wa + b.z * wb).normalized
     }
 }
 
