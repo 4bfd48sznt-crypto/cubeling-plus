@@ -7,7 +7,11 @@ on:
 
 jobs:
   build:
-    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - name: Generate app icon
@@ -33,6 +37,7 @@ jobs:
           ls -lh CubelingPlus-unsigned.ipa
       - uses: actions/upload-artifact@v4
         with:
-          name: CubelingPlus-unsigned-ipa
+          name: CubelingPlus-unsigned-ipa-${{ matrix.os }}
           path: CubelingPlus-unsigned.ipa
           if-no-files-found: error
+          
