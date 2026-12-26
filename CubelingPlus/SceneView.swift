@@ -1,6 +1,7 @@
 import SwiftUI
 import SceneKit
 import UIKit
+import QuartzCore
 
 /// 轻触觉反馈（添加/删除/选点/锁定等关键动作）
 enum Haptics {
@@ -38,7 +39,9 @@ struct CubeSceneView: UIViewRepresentable {
         view.autoenablesDefaultLighting = false
         view.backgroundColor = .clear
         view.antialiasingMode = .multisampling2X // iPad 视网膜下 2x 足够清晰，比 4x 省一半填充开销，拖动更跟手
-        view.preferredFramesPerSecond = 60
+        // 目标 120 帧：ProMotion 设备（iPad Pro/iPhone Pro）满帧 120，
+        // 60Hz 设备（如 iPad Air M2）由系统自动钳制到 60 满帧，不虚假宣传
+        view.preferredFramesPerSecond = 120
         view.rendersContinuously = false
         view.isJitteringEnabled = false
 
@@ -191,9 +194,22 @@ struct CubeSceneView: UIViewRepresentable {
             return geometry
         }
 
-        // MARK: 曲面体几何/材质
+        // MARK: 曲面体几何/材质（按参数+颜色+样式缓存，截面滑杆拖动时
+        // 分类翻转不再反复重建高分段几何/材质）
+
+        private static var curvedGeometryCache: [String: SCNGeometry] = [:]
+        private static var curvedOutlineCache: [String: SCNGeometry] = [:]
+        private static var curvedMaterialCache: [String: SCNMaterial] = [:]
 
         static func curvedMaterial(color: Int, style: Style) -> SCNMaterial {
+            let cacheKey = "\(color)|\(style)"
+            if let cached = curvedMaterialCache[cacheKey] { return cached }
+            let material = makeCurvedMaterial(color: color, style: style)
+            curvedMaterialCache[cacheKey] = material
+            return material
+        }
+
+        private static func makeCurvedMaterial(color: Int, style: Style) -> SCNMaterial {
             let mat = SCNMaterial()
             mat.diffuse.contents = Palette.uiColor(color)
             mat.lightingModel = .blinn
@@ -213,8 +229,58 @@ struct CubeSceneView: UIViewRepresentable {
             return mat
         }
 
+        /// 曲面体几何（带材质缓存版）：相同参数/颜色/样式直接复用，
+        /// 避免滑杆拖动时反复创建 72 分段几何
+        static func curvedGeometry(spec: CurvedSpec, color: Int, style: Style) -> SCNGeometry {
+            let cacheKey = "\(spec.kind.rawValue)|\(spec.radius)|\(spec.secondaryRadius)|\(spec.height)|\(color)|\(style)"
+            if let cached = curvedGeometryCache[cacheKey] { return cached }
+            if curvedGeometryCache.count > 96 { curvedGeometryCache.removeAll() }
+            let geometry = makeCurvedGeometry(spec: spec)
+            geometry.materials = [curvedMaterial(color: color, style: style)]
+            curvedGeometryCache[cacheKey] = geometry
+            return geometry
+        }
+
+        /// 曲面体轮廓线（带线色缓存版）
+        static func curvedOutlineGeometry(spec: CurvedSpec, lineColor: UIColor) -> SCNGeometry {
+            var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+            lineColor.getRed(&r, green: &g, blue: &b, alpha: &a)
+            let cacheKey = "\(spec.kind.rawValue)|\(spec.radius)|\(spec.secondaryRadius)|\(spec.height)|\(r)|\(g)|\(b)"
+            if let cached = curvedOutlineCache[cacheKey] { return cached }
+            if curvedOutlineCache.count > 96 { curvedOutlineCache.removeAll() }
+            let geometry = makeCurvedOutlineGeometry(spec: spec)
+            let lineMat = SCNMaterial()
+            lineMat.diffuse.contents = lineColor
+            lineMat.lightingModel = .constant
+            geometry.materials = [lineMat]
+            curvedOutlineCache[cacheKey] = geometry
+            return geometry
+        }
+
+        /// 截面填充/描边/选点连线共享材质（不再每 tick 新建）
+        static let sectionFillMaterial: SCNMaterial = {
+            let mat = SCNMaterial()
+            mat.diffuse.contents = Palette.sectionFill
+            mat.emission.contents = Palette.sectionFill.withAlphaComponent(0.45)
+            mat.isDoubleSided = true
+            mat.lightingModel = .constant
+            return mat
+        }()
+        static let sectionOutlineMaterial: SCNMaterial = {
+            let mat = SCNMaterial()
+            mat.diffuse.contents = UIColor.white
+            mat.lightingModel = .constant
+            return mat
+        }()
+        static let pickLineMaterial: SCNMaterial = {
+            let mat = SCNMaterial()
+            mat.diffuse.contents = Palette.pickMarker
+            mat.lightingModel = .constant
+            return mat
+        }()
+
         /// 曲面体几何：原生几何为主，空心管道为 SCNTube 真实空心管
-        static func curvedGeometry(spec: CurvedSpec) -> SCNGeometry {
+        private static func makeCurvedGeometry(spec: CurvedSpec) -> SCNGeometry {
             switch spec.kind {
             case .cylinder:
                 let g = SCNCylinder(radius: CGFloat(spec.radius),
@@ -252,7 +318,7 @@ struct CubeSceneView: UIViewRepresentable {
         }
 
         /// 曲面体轮廓线（前方/被切时框架呈现）：特征圆 + 纵线，无三角对角线
-        static func curvedOutlineGeometry(spec: CurvedSpec) -> SCNGeometry {
+        private static func makeCurvedOutlineGeometry(spec: CurvedSpec) -> SCNGeometry {
             var segments: [(Vec3, Vec3)] = []
             func circle(radius: Double, y: Double, count: Int = 64) {
                 for i in 0..<count {
@@ -407,6 +473,8 @@ struct CubeSceneView: UIViewRepresentable {
         private var cutCubes: [(center: Vec3, rotation: Mat3)] = []
         private var cutCurved: [(spec: CurvedSpec, center: Vec3, rotation: Mat3)] = []
         private var edgeNodes: [String: SCNNode] = [:]
+        /// 方块节点键缓存，避免每次同步为每块拼 UUID 字符串
+        private var cubeKeyCache: [UUID: String] = [:]
 
         init(store: StructureStore) { self.store = store }
 
@@ -521,13 +589,14 @@ struct CubeSceneView: UIViewRepresentable {
             sceneView?.setNeedsDisplay()
         }
 
-        // MARK: 拼合动画播放（CADisplayLink 60fps 直接驱动节点，不重建场景）
+        // MARK: 拼合动画播放（CADisplayLink 最高 120fps 直接驱动节点，不重建场景）
 
         private func startDisplayLinkIfNeeded() {
             guard displayLink == nil else { return }
             lastFrameTimestamp = 0
             let link = CADisplayLink(target: self, selector: #selector(assemblyFrame(_:)))
-            link.preferredFramesPerSecond = 60
+            // ProMotion 设备 120 帧驱动拼合动画，60Hz 设备自动钳制
+            link.preferredFrameRateRange = CAFrameRateRange(minimum: 80, maximum: 120, preferred: 120)
             link.add(to: .main, forMode: .common)
             displayLink = link
         }
@@ -594,7 +663,7 @@ struct CubeSceneView: UIViewRepresentable {
                 var worldPoint: Vec3
             }
             var cubeHits: [CubeHit] = []
-            var curvedHits: [(objectID: UUID, key: String, worldPoint: Vec3)] = []
+            var curvedHits: [(objectID: UUID, key: String, worldPoint: Vec3, worldNormal: Vec3)] = []
             var floorPoint: Vec3?
             for hit in hits {
                 guard let name = hit.node.name else { continue }
@@ -618,7 +687,10 @@ struct CubeSceneView: UIViewRepresentable {
                         curvedHits.append((oid, "curved:\(parts[1])",
                                            Vec3(Double(hit.worldCoordinates.x),
                                                 Double(hit.worldCoordinates.y),
-                                                Double(hit.worldCoordinates.z))))
+                                                Double(hit.worldCoordinates.z)),
+                                           Vec3(Double(hit.worldNormal.x),
+                                                Double(hit.worldNormal.y),
+                                                Double(hit.worldNormal.z))))
                     }
                 } else if name == "floor", floorPoint == nil {
                     floorPoint = Vec3(Double(hit.worldCoordinates.x),
@@ -645,7 +717,42 @@ struct CubeSceneView: UIViewRepresentable {
                     Haptics.tap()
                 }
             case .add:
-                if editHit == nil, let hit = curvedHit {
+                if let selected = store.selectedObject, selected.isEmpty {
+                    // 空对象第一块：用户点选的位置即第一块（底板/已有物体表面），
+                    // 不再自动生成在固定位置
+                    if let hit = editHit, let object = store.object(id: hit.objectID),
+                       let block = object.blocks.first(where: { $0.id == hit.blockID }) {
+                        // 相邻格世界中心 = 被点方块中心 + 法向主导轴单位向量
+                        let n = hit.worldNormal
+                        let ax = abs(n.x), ay = abs(n.y), az = abs(n.z)
+                        let step: Vec3
+                        if ax >= ay && ax >= az { step = Vec3(n.x >= 0 ? 1 : -1, 0, 0) }
+                        else if ay >= az { step = Vec3(0, n.y >= 0 ? 1 : -1, 0) }
+                        else { step = Vec3(0, 0, n.z >= 0 ? 1 : -1) }
+                        let center = store.worldCenter(object: object, block: block) + step
+                        store.placeFirstBlockInSelectedEmptyObject(worldCenter: center)
+                        Haptics.tap()
+                    } else if let hit = curvedHit {
+                        // 点曲面体表面：沿法向外推后吸附到最近格中心
+                        let raw = hit.worldPoint + hit.worldNormal.normalized * 0.6
+                        let center = Vec3(floor(raw.x) + 0.5,
+                                          max(0.5, floor(raw.y) + 0.5),
+                                          floor(raw.z) + 0.5)
+                        store.placeFirstBlockInSelectedEmptyObject(worldCenter: center)
+                        Haptics.tap()
+                    } else if let point = floorPoint {
+                        // 点底板：第一块精确落在点击格（计入空对象平移/姿态换算）
+                        let n = Double(store.gridSize)
+                        let cellX = min(max(Int(floor(point.x + n / 2)), 0), store.gridSize - 1)
+                        let cellZ = min(max(Int(floor(point.z + n / 2)), 0), store.gridSize - 1)
+                        let center = Vec3(Double(cellX) - n / 2 + 0.5, 0.5,
+                                          Double(cellZ) - n / 2 + 0.5)
+                        store.placeFirstBlockInSelectedEmptyObject(worldCenter: center)
+                        Haptics.tap()
+                    } else {
+                        store.toast = "点底板或已有物体表面，你点的位置就是第一块"
+                    }
+                } else if editHit == nil, let hit = curvedHit {
                     store.selectObject(id: hit.objectID)
                     store.toast = "曲面体不能加方块，可调尺寸/锁定/变换拼合"
                     Haptics.tap()
@@ -707,18 +814,18 @@ struct CubeSceneView: UIViewRepresentable {
         func sync(force: Bool) {
             guard worldNode != nil else { return }
             if !force && store.revision == lastRevision { return }
-            // 滑杆连续拖动节流：场景同步最多约 30fps，尾帧由定时补上，
-            // 避免每 tick 全量分类+重建截面几何造成拖动卡顿
+            // 滑杆连续拖动节流：场景同步最多约 60fps（120Hz 滑杆 tick 减半，
+            // 相机/动画仍可 120 帧），尾帧由定时补上，避免每 tick 全量重算
             if !force && store.continuousDragActive {
                 let now = ProcessInfo.processInfo.systemUptime
-                if now - lastSyncUptime < 1.0 / 30.0 {
+                if now - lastSyncUptime < 1.0 / 60.0 {
                     if pendingSyncWork == nil {
                         let work = DispatchWorkItem { [weak self] in
                             self?.pendingSyncWork = nil
                             self?.sync(force: false)
                         }
                         pendingSyncWork = work
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.034, execute: work)
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.017, execute: work)
                     }
                     return
                 }
@@ -757,7 +864,11 @@ struct CubeSceneView: UIViewRepresentable {
         }
 
         private func key(objectID: UUID, blockID: UUID) -> String {
-            "\(objectID.uuidString):\(blockID.uuidString)"
+            if let cached = cubeKeyCache[blockID] { return cached }
+            if cubeKeyCache.count > 4096 { cubeKeyCache.removeAll() }
+            let value = "\(objectID.uuidString):\(blockID.uuidString)"
+            cubeKeyCache[blockID] = value
+            return value
         }
 
         private func syncObjectsAndCubes(animateNew: Bool) {
@@ -767,8 +878,9 @@ struct CubeSceneView: UIViewRepresentable {
             var seenCubes = Set<String>()
             var seenCurved = Set<UUID>()
             var classification: [String: SectionClass] = [:]
-            cutCubes = []
-            cutCurved = []
+            classification.reserveCapacity(store.totalBlocks + store.objects.count)
+            cutCubes.removeAll(keepingCapacity: true)
+            cutCurved.removeAll(keepingCapacity: true)
 
             for object in store.objects {
                 seenObjects.insert(object.id)
@@ -899,21 +1011,17 @@ struct CubeSceneView: UIViewRepresentable {
                     }
                     node.position = SCNVector3(0, 0, 0)
                     if curvedStyles[object.id] != fingerprint {
-                        let geometry = SharedAssets.curvedGeometry(spec: spec)
-                        geometry.materials = [SharedAssets.curvedMaterial(color: color, style: style)]
-                        node.geometry = geometry
+                        node.geometry = SharedAssets.curvedGeometry(spec: spec, color: color, style: style)
                         curvedStyles[object.id] = fingerprint
                         // 前方/被切：特征轮廓线框架（被切用品红）
                         node.childNode(withName: "curved-edge", recursively: false)?
                             .removeFromParentNode()
                         if cls != .behind {
-                            let outline = SharedAssets.curvedOutlineGeometry(spec: spec)
-                            let lineMat = SCNMaterial()
-                            lineMat.diffuse.contents = cls == .cut
-                                ? Palette.pickMarker
-                                : Palette.uiColor(color).darker(by: 0.3)
-                            lineMat.lightingModel = .constant
-                            outline.materials = [lineMat]
+                            let outline = SharedAssets.curvedOutlineGeometry(
+                                spec: spec,
+                                lineColor: cls == .cut
+                                    ? Palette.pickMarker
+                                    : Palette.uiColor(color).darker(by: 0.3))
                             let edgeNode = SCNNode(geometry: outline)
                             edgeNode.name = "curved-edge"
                             edgeNode.renderingOrder = 6
@@ -1079,6 +1187,12 @@ struct CubeSceneView: UIViewRepresentable {
             var fillIndices: [Int32] = []
             var outlineVertices: [SCNVector3] = []
             var outlineIndices: [Int32] = []
+            let estimated = cutCubes.count * 6 + cutCurved.count * 256
+            fillVertices.reserveCapacity(estimated)
+            fillNormals.reserveCapacity(estimated)
+            fillIndices.reserveCapacity(estimated * 2)
+            outlineVertices.reserveCapacity(estimated)
+            outlineIndices.reserveCapacity(estimated)
 
             for cut in cutCubes {
                 let polygon = SectionMath.intersectionPolygon(center: cut.center,
@@ -1137,12 +1251,7 @@ struct CubeSceneView: UIViewRepresentable {
                     sources: [SCNGeometrySource(vertices: fillVertices),
                               SCNGeometrySource(normals: fillNormals)],
                     elements: [SCNGeometryElement(indices: fillIndices, primitiveType: .triangles)])
-                let fillMat = SCNMaterial()
-                fillMat.diffuse.contents = Palette.sectionFill
-                fillMat.emission.contents = Palette.sectionFill.withAlphaComponent(0.45)
-                fillMat.isDoubleSided = true
-                fillMat.lightingModel = .constant
-                fillGeometry.materials = [fillMat]
+                fillGeometry.materials = [SharedAssets.sectionFillMaterial]
                 fillNode.geometry = fillGeometry
                 fillNode.renderingOrder = 8
                 fillNode.isHidden = false
@@ -1151,10 +1260,7 @@ struct CubeSceneView: UIViewRepresentable {
                 let outlineGeometry = SCNGeometry(
                     sources: [SCNGeometrySource(vertices: outlineVertices)],
                     elements: [SCNGeometryElement(indices: outlineIndices, primitiveType: .line)])
-                let outlineMat = SCNMaterial()
-                outlineMat.diffuse.contents = UIColor.white
-                outlineMat.lightingModel = .constant
-                outlineGeometry.materials = [outlineMat]
+                outlineGeometry.materials = [SharedAssets.sectionOutlineMaterial]
                 outlineNode.geometry = outlineGeometry
                 outlineNode.renderingOrder = 9
                 outlineNode.isHidden = false
@@ -1254,10 +1360,7 @@ struct CubeSceneView: UIViewRepresentable {
                 let geometry = SCNGeometry(
                     sources: [SCNGeometrySource(vertices: vertices)],
                     elements: [SCNGeometryElement(indices: indices, primitiveType: .line)])
-                let mat = SCNMaterial()
-                mat.diffuse.contents = Palette.pickMarker
-                mat.lightingModel = .constant
-                geometry.materials = [mat]
+                geometry.materials = [SharedAssets.pickLineMaterial]
                 let lineNode = ensureNode(&pickLineNode, name: "pick-lines", in: world)
                 lineNode.geometry = geometry
                 lineNode.renderingOrder = 10
