@@ -97,6 +97,8 @@ struct PolyObject: Identifiable, Codable, Equatable {
 
     /// 质心（局部坐标，方块中心平均）
     var isCurved: Bool { curved != nil }
+    /// 空对象：新建后尚未放第一块（非曲面体且无方块）
+    var isEmpty: Bool { curved == nil && blocks.isEmpty }
     var centroid: Vec3 {
         if let curved {
             // 曲面体锚点：底板中央上方，几何中心落在锚点处
@@ -418,6 +420,8 @@ final class StructureStore: ObservableObject {
     // MARK: 查询
 
     var totalBlocks: Int { objects.reduce(0) { $0 + $1.blocks.count } }
+    /// 是否有实体对象（非空方块对象或曲面体）
+    var hasSolidObject: Bool { objects.contains { $0.isCurved || !$0.blocks.isEmpty } }
     var selectedObject: PolyObject? { objects.first { $0.id == selectedObjectID } }
 
     func object(id: UUID) -> PolyObject? { objects.first { $0.id == id } }
@@ -499,6 +503,9 @@ final class StructureStore: ObservableObject {
 
     /// 对象间重叠的方块对数（估算：世界中心距 < 0.85 视为重叠），带指纹缓存
     var overlapPairCount: Int {
+        // 滑杆连续拖动中直接用上次结果：姿态每 tick 变化会让指纹失效，
+        // 全量重算（哈希全部方块+分桶）是拖动掉帧来源之一；松手后重绘自然刷新
+        if continuousDragActive && overlapCacheValid { return overlapCacheValue }
         // 整数哈希指纹（避免每次 SwiftUI 重绘拼大字符串，滑杆拖动时尤甚）
         var hasher = Hasher()
         for object in objects {
@@ -606,21 +613,25 @@ final class StructureStore: ObservableObject {
     // MARK: 对象管理
 
     private func nextObjectName() -> String {
-        "对象\(objects.count + 1)"
+        var n = objects.count + 1
+        while objects.contains(where: { $0.name == "对象\(n)" }) { n += 1 }
+        return "对象\(n)"
     }
 
-    /// 新建对象（中央一块起步），并选中它
+    /// 新建空白对象：不自动在固定位置生成第一块。
+    /// 自动选中并切到「添加」模式，用户点选的位置（底板/已有物体表面）
+    /// 即为该对象的第一个方块（少爷 2026-12-26 要求）。
     func addObject() {
         pushUndo()
-        let c = gridSize / 2
         let object = PolyObject(name: nextObjectName(),
-                                colorIndex: objects.count % Palette.count,
-                                blocks: [CubeBlock(x: c, y: 0, z: c, colorIndex: selectedColor)])
+                                colorIndex: selectedColor,
+                                blocks: [])
         objects.append(object)
         selectedObjectID = object.id
-        markAnimated(0.3)
+        mode = .add
         bumpAndSave()
-        toast = "已新建\(object.name)，切到「添加」模式搭它"
+        toast = "已新建空对象「\(object.name)」，点底板或已有物体表面，你点的位置就是第一块"
+        Haptics.tap()
     }
 
     /// 以现成方块集合载入新对象（图形库/拍照生成），坐标自动平移到到板中央
@@ -770,11 +781,34 @@ final class StructureStore: ObservableObject {
         }
         guard let idx = editableIndex(of: objectID) else { return }
         guard objects[idx].block(atX: x, y: y, z: z) == nil else { return }
+        let wasEmpty = objects[idx].isEmpty
         pushUndo()
         let color = autoColorByLayer ? ((y % Palette.count) + Palette.count) % Palette.count : selectedColor
         objects[idx].blocks.append(CubeBlock(x: x, y: y, z: z, colorIndex: color))
+        if wasEmpty {
+            toast = "第一块已放在你点的位置，继续点相邻面往上搭"
+        }
         markAnimated(0.18)
         bumpAndSave()
+    }
+
+    /// 空对象第一块落在用户点选处：把目标世界中心换算回该对象局部格坐标。
+    /// 点已有物体表面时由 SceneKit 层算出相邻格的世界中心传入。
+    @discardableResult
+    func placeFirstBlockInSelectedEmptyObject(worldCenter: Vec3) -> Bool {
+        guard let object = selectedObject, object.isEmpty else { return false }
+        if object.locked {
+            toast = "「\(object.name)」已锁定，先解锁再放第一块"
+            return true
+        }
+        // 世界中心 -> 局部中心：local = centroid + R^T (world - nodePos)
+        let localCenter = object.centroid
+            + object.rotation.applyTranspose(worldCenter - objectNodePosition(object))
+        let x = Int((localCenter.x - 0.5).rounded())
+        let y = max(0, Int((localCenter.y - 0.5).rounded()))
+        let z = Int((localCenter.z - 0.5).rounded())
+        addBlock(objectID: object.id, x: x, y: y, z: z)
+        return true
     }
 
     /// 点底板：在选中对象对应列向上叠（该列已有块则叠到顶）
@@ -875,7 +909,10 @@ final class StructureStore: ObservableObject {
             bumpAndSave()
             return
         }
-        guard !objects[idx].blocks.isEmpty else { return }
+        guard !objects[idx].blocks.isEmpty else {
+            toast = "空对象先放第一块，再旋转/翻转"
+            return
+        }
         pushUndo()
         let blocks = objects[idx].blocks
         func center(_ values: [Int]) -> Double {
@@ -921,7 +958,10 @@ final class StructureStore: ObservableObject {
             bumpAndSave()
             return
         }
-        guard !objects[idx].blocks.isEmpty else { return }
+        guard !objects[idx].blocks.isEmpty else {
+            toast = "空对象先放第一块，再旋转/翻转"
+            return
+        }
         pushUndo()
         let blocks = objects[idx].blocks
         let xs = blocks.map { $0.x }, ys = blocks.map { $0.y }, zs = blocks.map { $0.z }
@@ -1033,11 +1073,11 @@ final class StructureStore: ObservableObject {
 
     /// 保存当前各对象位姿为分散起点（之后把对象拼到一起再播放）
     func captureAssemblyStart() {
-        guard !objects.isEmpty else {
-            toast = "还没有对象，先搭好再保存起点"
+        guard hasSolidObject else {
+            toast = "还没有实体对象，先搭好再保存起点"
             return
         }
-        capturedStartPoses = Dictionary(uniqueKeysWithValues: objects.map {
+        capturedStartPoses = Dictionary(uniqueKeysWithValues: objects.filter { !$0.isEmpty }.map {
             ($0.id, ObjectPose(offset: $0.offset, euler: $0.euler))
         })
         toast = "已保存当前位姿为分散起点，拼好后点「播放拼合动画」"
@@ -1054,23 +1094,25 @@ final class StructureStore: ObservableObject {
     /// 没有手动起点（或对象对不上）则按顺序绕圈自动散开并略旋转。
     /// 默认自动播放；演示期间编辑禁用、截面暂时隐藏，退出后恢复。
     func startAssemblyAnimation() {
-        guard !objects.isEmpty else {
-            toast = "还没有对象，无法播放拼合动画"
+        // 空对象不参与演示（无实体、也不占错峰名额）
+        let solidObjects = objects.filter { !$0.isEmpty }
+        guard !solidObjects.isEmpty else {
+            toast = "还没有实体对象，无法播放拼合动画"
             return
         }
-        assemblyEndPoses = Dictionary(uniqueKeysWithValues: objects.map {
+        assemblyEndPoses = Dictionary(uniqueKeysWithValues: solidObjects.map {
             ($0.id, ObjectPose(offset: $0.offset, euler: $0.euler))
         })
-        assemblyOrder = objects.map { $0.id }
+        assemblyOrder = solidObjects.map { $0.id }
         var starts: [UUID: ObjectPose] = [:]
-        for (index, object) in objects.enumerated() {
+        for (index, object) in solidObjects.enumerated() {
             if let captured = capturedStartPoses[object.id] {
                 starts[object.id] = captured
             } else {
                 // 黄金角绕圈散开，避免对象互相重叠；略抬高并转一个角度，
                 // 拼合时同时落下+转正，过程连贯
                 let angle = Double(index) * 2.399963
-                let radius = objects.count == 1 ? 3.5 : 3.6 + Double(index % 3) * 1.1
+                let radius = solidObjects.count == 1 ? 3.5 : 3.6 + Double(index % 3) * 1.1
                 let scatter = Vec3(cos(angle) * radius,
                                    0.9 + Double(index % 3) * 0.7,
                                    sin(angle) * radius)
@@ -1180,8 +1222,8 @@ final class StructureStore: ObservableObject {
             toast = "题卡名称不能为空"
             return
         }
-        guard !objects.isEmpty else {
-            toast = "当前没有对象，先搭好立体再存题卡"
+        guard hasSolidObject else {
+            toast = "当前没有实体对象，先搭好立体再存题卡"
             return
         }
         pendingCardName = trimmed
