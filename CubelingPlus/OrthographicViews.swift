@@ -16,6 +16,26 @@ extension StructureStore {
     func placedCells() -> [PlacedCell] {
         var cells: [PlacedCell] = []
         for object in objects {
+            if let spec = object.curved {
+                // 曲面体投影近似：以包围半径足迹填充格子、高度取整（3D 为准）
+                let center = objectNodePosition(object)
+                let cx = Int((center.x + Double(gridSize) / 2 - 0.5).rounded())
+                let cz = Int((center.z + Double(gridSize) / 2 - 0.5).rounded())
+                let r = Int(spec.boundingRadius.rounded())
+                let levels = max(1, Int(spec.height.rounded()))
+                for dx in -r...r {
+                    for dz in -r...r where Double(dx * dx + dz * dz) <= spec.boundingRadius * spec.boundingRadius {
+                        for y in 0..<levels {
+                            cells.append(PlacedCell(
+                                x: cx + dx, y: y, z: cz + dz,
+                                colorIndex: object.colorIndex,
+                                world: Vec3(center.x + Double(dx), Double(y) + 0.5,
+                                            center.z + Double(dz))))
+                        }
+                    }
+                }
+                continue
+            }
             let centers = worldCenters(object: object)
             for (block, center) in zip(object.blocks, centers) {
                 cells.append(PlacedCell(
@@ -155,7 +175,7 @@ struct OrthographicViews: View {
                     ProjectionView(title: "俯视图", cells: topCells)
                         .frame(height: 240)
                 }
-                Text("任意角度旋转的对象按取整位置近似投影，以 3D 视图为准")
+                Text("任意角度旋转与曲面体按取整/包围体近似投影，以 3D 视图为准")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
