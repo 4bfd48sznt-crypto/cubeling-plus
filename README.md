@@ -1,4 +1,4 @@
-# 立方截面 CubelingPlus v4
+# 立方截面 CubelingPlus v5
 
 类似 Cubeling 的立方体搭建教育 app，SwiftUI + SceneKit 原生实现，无第三方依赖。
 iOS 16+，iPhone / iPad 通用（iPad 优先适配）。Bundle ID：`com.haoxiang.cubelingplus`
@@ -6,6 +6,12 @@ iOS 16+，iPhone / iPad 通用（iPad 优先适配）。Bundle ID：`com.haoxian
 ## 功能
 - **精致建模**：方块几乎无缝贴合（边长 0.99/间距 1.0）、小倒角、面纹理细描边
 - **防误触**：默认查看模式只旋转缩放；添加/删除/上色/选截面点显式切换
+- **新建空对象**：不自动在固定位置生成第一块，点底板/已有物体表面，
+  你点的位置就是第一块；空对象在列表/状态条明确标识
+- **液态玻璃 UI**：iOS 26+ 系统 glassEffect，低版本材质+高光描边近似，
+  部署目标仍 iOS 16
+- **120 帧目标**：ProMotion 设备满帧 120，60Hz 设备（如 iPad Air M2）
+  稳定 60 满帧；滑杆节流/几何材质缓存/拖动零高频刷新
 - **自由截面**：三点定面、两点定面（转角+平行移动）、常规平面；
   后方实体保留、前方框架透明、截面多边形橙红填充（真实平面-立方体求交）
 - **立体拼合**：多多面体对象，锁定后不可增删，各自 90° 旋转/翻转/平移/任意角度
@@ -19,7 +25,7 @@ iOS 16+，iPhone / iPad 通用（iPad 优先适配）。Bundle ID：`com.haoxian
 - **题卡**：保存立体+截面+相机视角，可命名/标注来源，打开恢复、改名、删除
 - 颜色调色板、撤销/重做、自动保存（v1 存档自动迁移）、平面图/三视图
 
-详见 V2-NOTES.md、V3-NOTES.md 与 V4-NOTES.md。
+详见 V2-NOTES.md、V3-NOTES.md、V4-NOTES.md 与 V5-NOTES.md。
 
 ## 打包
 - Codemagic：根目录 `codemagic.yaml`，工作流 iOS Unsigned IPA（Mac mini M2）
