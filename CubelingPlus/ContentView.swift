@@ -11,6 +11,63 @@ struct PressableStyle: ButtonStyle {
     }
 }
 
+/// 液态玻璃质感：iOS 26+ 用系统 glassEffect（真折射/边缘高光），
+/// 低版本回退 ultraThinMaterial + 渐变高光 + 描边近似玻璃。
+/// 部署目标保持 iOS 16，glassEffect 以 #available 守卫。
+struct LiquidGlass<S: InsettableShape>: ViewModifier {
+    var shape: S
+    var tint: Color? = nil
+    var interactive: Bool = false
+    @Environment(\.colorScheme) private var colorScheme
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if #available(iOS 26.0, *) {
+            content.glassEffect(glass, in: shape)
+        } else {
+            content
+                .background {
+                    shape.fill(
+                        LinearGradient(
+                            colors: [
+                                (tint ?? Color.white).opacity(colorScheme == .dark ? 0.16 : 0.30),
+                                (tint ?? Color.white).opacity(0.03)
+                            ],
+                            startPoint: .topLeading, endPoint: .bottomTrailing))
+                }
+                .background(.ultraThinMaterial, in: shape)
+                .overlay {
+                    shape.strokeBorder(
+                        LinearGradient(
+                            colors: [
+                                Color.white.opacity(colorScheme == .dark ? 0.38 : 0.65),
+                                Color.white.opacity(0.08),
+                                Color.black.opacity(0.06)
+                            ],
+                            startPoint: .topLeading, endPoint: .bottomTrailing),
+                        lineWidth: 1)
+                }
+                .shadow(color: .black.opacity(0.10), radius: 12, y: 5)
+        }
+    }
+
+    @available(iOS 26.0, *)
+    private var glass: Glass {
+        var result = Glass.regular
+        if let tint { result = result.tint(tint) }
+        if interactive { result = result.interactive() }
+        return result
+    }
+}
+
+extension View {
+    /// 液态玻璃背景（面板/工具栏/胶囊/按钮统一入口）
+    func liquidGlass<S: InsettableShape>(in shape: S, tint: Color? = nil,
+                               interactive: Bool = false) -> some View {
+        modifier(LiquidGlass(shape: shape, tint: tint, interactive: interactive))
+    }
+}
+
 /// 主界面 v2：iPad 右侧面板优先，iPhone 底部面板。
 /// 设计：毛玻璃材质、大圆角卡片、克制描边/阴影、SF Symbols、
 /// 模式/页签胶囊用 matchedGeometry 滑动、面板与状态变化 spring 过渡。
@@ -74,9 +131,7 @@ struct ContentView: View {
                         .multilineTextAlignment(.center)
                         .padding(.horizontal, 18)
                         .padding(.vertical, 12)
-                        .background(.ultraThinMaterial, in: Capsule())
-                        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.1)))
-                        .shadow(color: .black.opacity(0.14), radius: 14, y: 6)
+                        .liquidGlass(in: Capsule())
                         .padding(.horizontal, 24)
                         .padding(.bottom, 26)
                 }
@@ -276,7 +331,7 @@ struct ContentView: View {
             VStack(alignment: .leading, spacing: 1) {
                 Text(statusTitle)
                     .font(.subheadline.weight(.semibold))
-                Text(store.mode.hint)
+                Text(statusHint)
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
@@ -314,12 +369,17 @@ struct ContentView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous)
-            .strokeBorder(Color.primary.opacity(0.08)))
-        .shadow(color: .black.opacity(0.10), radius: 12, y: 5)
+        .liquidGlass(in: RoundedRectangle(cornerRadius: 18, style: .continuous))
         .frame(maxWidth: 430, alignment: .leading)
         .animation(.spring(response: 0.35, dampingFraction: 0.85), value: store.mode)
+    }
+
+    /// 空对象选中时状态条明确提示第一块落点由用户点选
+    private var statusHint: String {
+        if store.mode == .add, let object = store.selectedObject, object.isEmpty {
+            return "「\(object.name)」是空对象：点底板或已有物体表面，你点的位置就是第一块"
+        }
+        return store.mode.hint
     }
 
     private var statusTitle: String {
@@ -330,7 +390,8 @@ struct ContentView: View {
             return "\(store.mode.rawValue)模式 · 截面生效中"
         }
         if let object = store.selectedObject {
-            return "\(store.mode.rawValue)模式 · \(object.name)\(object.locked ? "（已锁定）" : "")"
+            let emptyText = object.isEmpty ? "（空对象）" : ""
+            return "\(store.mode.rawValue)模式 · \(object.name)\(emptyText)\(object.locked ? "（已锁定）" : "")"
         }
         return "\(store.mode.rawValue)模式"
     }
@@ -374,8 +435,7 @@ struct ContentView: View {
                 }
             }
             .padding(3)
-            .background(.ultraThinMaterial, in: Capsule())
-            .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08)))
+            .liquidGlass(in: Capsule(), interactive: true)
 
             if tab == .scene3D {
                 if store.currentPlane != nil {
@@ -404,8 +464,7 @@ struct ContentView: View {
             Image(systemName: icon)
                 .font(.body.weight(.medium))
                 .frame(width: 44, height: 44)
-                .background(.ultraThinMaterial, in: Circle())
-                .overlay(Circle().strokeBorder(Color.primary.opacity(0.08)))
+                .liquidGlass(in: Circle(), interactive: true)
         }
         .buttonStyle(PressableStyle())
         .accessibilityLabel(label)
@@ -464,7 +523,7 @@ struct ContentView: View {
             .animation(.spring(response: 0.4, dampingFraction: 0.88), value: store.objects.count)
             .animation(.spring(response: 0.4, dampingFraction: 0.88), value: store.selectedObjectID)
         }
-        .background(.ultraThinMaterial)
+        .liquidGlass(in: Rectangle())
     }
 
     private func card<Content: View>(title: String, icon: String,
@@ -477,11 +536,7 @@ struct ContentView: View {
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(uiColor: .secondarySystemGroupedBackground),
-                    in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous)
-            .strokeBorder(Color.primary.opacity(0.05)))
-        .shadow(color: .black.opacity(0.04), radius: 10, y: 4)
+        .liquidGlass(in: RoundedRectangle(cornerRadius: 22, style: .continuous))
     }
 
     private func smallButton(icon: String, title: String, tint: Color = .primary,
@@ -492,8 +547,8 @@ struct ContentView: View {
                 Text(title).font(.caption.weight(.medium))
             }
             .frame(maxWidth: .infinity, minHeight: 54)
-            .background(Color.primary.opacity(0.06),
-                        in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+            .liquidGlass(in: RoundedRectangle(cornerRadius: 15, style: .continuous),
+                         interactive: true)
             .foregroundStyle(tint)
         }
         .buttonStyle(PressableStyle())
@@ -533,7 +588,9 @@ struct ContentView: View {
                                         .opacity(0.35), radius: 8, y: 4)
                             } else {
                                 RoundedRectangle(cornerRadius: 15, style: .continuous)
-                                    .fill(Color.primary.opacity(0.06))
+                                    .fill(Color.white.opacity(0.10))
+                                    .overlay(RoundedRectangle(cornerRadius: 15, style: .continuous)
+                                        .strokeBorder(Color.white.opacity(0.35), lineWidth: 1))
                             }
                         }
                         .foregroundStyle(store.mode == item ? Color.white : Color.primary)
@@ -571,16 +628,18 @@ struct ContentView: View {
                 withAnimation(.spring(response: 0.4, dampingFraction: 0.85)) {
                     store.addObject()
                 }
-                Haptics.tap()
             } label: {
-                Label("新建对象", systemImage: "plus.circle.fill")
+                Label("新建空对象", systemImage: "plus.circle.fill")
                     .font(.subheadline.weight(.semibold))
                     .frame(maxWidth: .infinity, minHeight: 48)
-                    .background(Color.accentColor.opacity(0.14),
-                                in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+                    .liquidGlass(in: RoundedRectangle(cornerRadius: 15, style: .continuous),
+                                 tint: Color.accentColor, interactive: true)
                     .foregroundStyle(Color.accentColor)
             }
             .buttonStyle(PressableStyle())
+            Text("新建的是空对象，不会自动在固定位置生成方块；点底板或已有物体表面，你点的位置就是它的第一块。")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
         }
     }
 
@@ -659,6 +718,9 @@ struct ContentView: View {
         let lockText = object.locked ? " · 已锁定" : ""
         if let spec = object.curved {
             return "\(spec.kind.rawValue) · \(spec.dimensionText)\(lockText)"
+        }
+        if object.isEmpty {
+            return "空对象 · 待放第一块（点底板/物体表面）\(lockText)"
         }
         return "\(object.blocks.count) 块\(lockText)"
     }
@@ -771,6 +833,12 @@ struct ContentView: View {
     private var transformCard: some View {
         card(title: "选中对象变换（锁定也可拼合）", icon: "rotate.3d") {
             if let object = store.selectedObject {
+                if object.isEmpty {
+                    Label("空对象：先在「添加」模式点底板或已有物体表面放第一块，再旋转/翻转/平移拼合",
+                          systemImage: "hand.tap.fill")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.orange)
+                }
                 Text("90° 旋转")
                     .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
                 HStack(spacing: 8) {
@@ -1159,8 +1227,8 @@ struct ContentView: View {
                     .foregroundStyle(.white)
             }
             .buttonStyle(PressableStyle())
-            .disabled(store.objects.isEmpty)
-            .opacity(store.objects.isEmpty ? 0.45 : 1)
+            .disabled(!store.hasSolidObject)
+            .opacity(store.hasSolidObject ? 1 : 0.45)
             HStack(spacing: 8) {
                 smallButton(icon: "pin.fill", title: store.hasCapturedStart ? "更新分散起点" : "保存分散起点") {
                     store.captureAssemblyStart(); Haptics.tap()
@@ -1293,8 +1361,8 @@ struct ContentView: View {
                     .foregroundStyle(Color.accentColor)
             }
             .buttonStyle(PressableStyle())
-            .disabled(store.objects.isEmpty)
-            .opacity(store.objects.isEmpty ? 0.45 : 1)
+            .disabled(!store.hasSolidObject)
+            .opacity(store.hasSolidObject ? 1 : 0.45)
             if store.cards.isEmpty {
                 Text("还没有题卡。搭好立体、截好截面后存一张，下次打开连截面和视角一起恢复。")
                     .font(.caption)
