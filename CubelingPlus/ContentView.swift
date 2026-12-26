@@ -1,17 +1,38 @@
 import SwiftUI
+import UIKit
 
-/// 主界面：iOS 原生设计语言
-/// - 毛玻璃浮动工具栏/面板（.ultraThinMaterial）、大圆角卡片、SF Symbols
-/// - 深浅色自适应（系统语义色），配色克制，无花哨渐变
-/// - 调色板/滑杆大触控（≥44pt），选中态高亮 + spring 动画
-/// - 每个可收起面板都有可见关闭按钮
+/// 按压缩放的按钮样式（所有可点卡片/按钮统一手感）
+struct PressableStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.95 : 1.0)
+            .opacity(configuration.isPressed ? 0.85 : 1.0)
+            .animation(.spring(response: 0.25, dampingFraction: 0.7), value: configuration.isPressed)
+    }
+}
+
+/// 主界面 v2：iPad 右侧面板优先，iPhone 底部面板。
+/// 设计：毛玻璃材质、大圆角卡片、克制描边/阴影、SF Symbols、
+/// 模式/页签胶囊用 matchedGeometry 滑动、面板与状态变化 spring 过渡。
 struct ContentView: View {
     @StateObject private var store = StructureStore()
     @State private var tab: ViewTab = .scene3D
     @State private var isometricRequest = 0
     @State private var showPanel = true
     @State private var showClearConfirm = false
+    @State private var pendingDeleteObjectID: UUID?
+    @State private var showRename = false
+    @State private var renameText = ""
+    @State private var pickerSource: PickerSource?
+    @State private var pickedImage: UIImage?
+    @State private var showPhotoSheet = false
     @Environment(\.horizontalSizeClass) private var sizeClass
+    @Namespace private var pillNamespace
+
+    enum PickerSource: Identifiable {
+        case camera, library
+        var id: String { self == .camera ? "camera" : "library" }
+    }
 
     var body: some View {
         ZStack {
@@ -22,7 +43,7 @@ struct ContentView: View {
                     mainArea
                     if showPanel {
                         controlPanel
-                            .frame(width: 330)
+                            .frame(width: 362)
                             .transition(.move(edge: .trailing).combined(with: .opacity))
                     }
                 }
@@ -31,45 +52,169 @@ struct ContentView: View {
                     mainArea
                     if showPanel {
                         controlPanel
-                            .frame(maxHeight: 380)
+                            .frame(maxHeight: 400)
                             .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
                 }
             }
+
+            // 轻提示 toast
+            if !store.toast.isEmpty {
+                VStack {
+                    Spacer()
+                    Text(store.toast)
+                        .font(.subheadline.weight(.medium))
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 12)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.1)))
+                        .shadow(color: .black.opacity(0.14), radius: 14, y: 6)
+                        .padding(.horizontal, 24)
+                        .padding(.bottom, 26)
+                }
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+                .zIndex(10)
+            }
         }
-        .animation(.spring(response: 0.38, dampingFraction: 0.86), value: showPanel)
-        .confirmationDialog("清空全部立方体？", isPresented: $showClearConfirm, titleVisibility: .visible) {
+        .animation(.spring(response: 0.4, dampingFraction: 0.86), value: showPanel)
+        .animation(.spring(response: 0.38, dampingFraction: 0.85), value: store.toast)
+        .onChange(of: store.toast) { newValue in
+            guard !newValue.isEmpty else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.8) {
+                if store.toast == newValue {
+                    withAnimation { store.toast = "" }
+                }
+            }
+        }
+        .confirmationDialog("清空全部对象？", isPresented: $showClearConfirm, titleVisibility: .visible) {
             Button("清空", role: .destructive) { store.clearAll() }
             Button("取消", role: .cancel) {}
         }
+        .confirmationDialog("删除这个对象？",
+                            isPresented: Binding(get: { pendingDeleteObjectID != nil },
+                                                 set: { if !$0 { pendingDeleteObjectID = nil } }),
+                            titleVisibility: .visible) {
+            Button("删除", role: .destructive) {
+                if let id = pendingDeleteObjectID { store.deleteObject(id: id) }
+                pendingDeleteObjectID = nil
+            }
+            Button("取消", role: .cancel) { pendingDeleteObjectID = nil }
+        }
+        .alert("重命名对象", isPresented: $showRename) {
+            TextField("名称", text: $renameText)
+            Button("保存") {
+                if let id = store.selectedObjectID {
+                    store.renameObject(id: id, name: renameText)
+                }
+            }
+            Button("取消", role: .cancel) {}
+        }
+        .sheet(item: $pickerSource) { source in
+            ImagePicker(source: source == .camera ? .camera : .photoLibrary) { image in
+                if let image {
+                    pickedImage = image
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                        showPhotoSheet = true
+                    }
+                }
+            }
+            .ignoresSafeArea()
+        }
+        .sheet(isPresented: $showPhotoSheet) {
+            if let pickedImage {
+                PhotoGenerateSheet(store: store, image: pickedImage)
+            }
+        }
     }
 
-    // MARK: 主区域（视图切换 + 内容）
+    // MARK: 主区域
 
     private var mainArea: some View {
         VStack(spacing: 12) {
             topBar
-            ZStack {
-                switch tab {
-                case .scene3D:
-                    CubeSceneView(store: store, isometricRequest: isometricRequest)
-                        .transition(.opacity)
-                case .plan:
-                    PlanView(store: store)
-                        .transition(.opacity)
-                case .ortho:
-                    OrthographicViews(store: store)
-                        .transition(.opacity)
+            ZStack(alignment: .topLeading) {
+                Group {
+                    switch tab {
+                    case .scene3D:
+                        CubeSceneView(store: store, isometricRequest: isometricRequest)
+                    case .plan:
+                        PlanView(store: store)
+                    case .ortho:
+                        OrthographicViews(store: store)
+                    }
+                }
+                .transition(.opacity)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                if tab == .scene3D {
+                    statusPill
+                        .padding(14)
+                        .transition(.opacity.combined(with: .move(edge: .top)))
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Color(uiColor: .secondarySystemGroupedBackground),
-                        in: RoundedRectangle(cornerRadius: 24, style: .continuous))
-            .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+                        in: RoundedRectangle(cornerRadius: 26, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 26, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.06)))
+            .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
+            .shadow(color: .black.opacity(0.06), radius: 18, y: 8)
             .padding(.horizontal, 12)
             .padding(.bottom, 12)
-            .animation(.easeInOut(duration: 0.25), value: tab)
+            .animation(.easeInOut(duration: 0.28), value: tab)
         }
+    }
+
+    /// 当前模式/截面进度状态条，一目了然防误触
+    private var statusPill: some View {
+        HStack(spacing: 10) {
+            Image(systemName: store.mode.icon)
+                .font(.body.weight(.semibold))
+                .foregroundStyle(store.mode == .view ? Color.accentColor : Color.orange)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(statusTitle)
+                    .font(.subheadline.weight(.semibold))
+                Text(store.mode.hint)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+            if store.sectionKind.neededPoints > 0 {
+                HStack(spacing: 5) {
+                    ForEach(0..<store.sectionKind.neededPoints, id: \.self) { i in
+                        Circle()
+                            .fill(i < store.pickedPoints.count
+                                  ? Color(red: 1, green: 0.15, blue: 0.65)
+                                  : Color.secondary.opacity(0.3))
+                            .frame(width: 10, height: 10)
+                            .scaleEffect(i < store.pickedPoints.count ? 1.15 : 1.0)
+                    }
+                }
+                .animation(.spring(response: 0.3, dampingFraction: 0.6),
+                           value: store.pickedPoints.count)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous)
+            .strokeBorder(Color.primary.opacity(0.08)))
+        .shadow(color: .black.opacity(0.10), radius: 12, y: 5)
+        .frame(maxWidth: 430, alignment: .leading)
+        .animation(.spring(response: 0.35, dampingFraction: 0.85), value: store.mode)
+    }
+
+    private var statusTitle: String {
+        if store.mode == .sectionPick {
+            return "\(store.sectionKind.rawValue) · 已选 \(store.pickedPoints.count)/\(store.sectionKind.neededPoints) 点"
+        }
+        if store.currentPlane != nil {
+            return "\(store.mode.rawValue)模式 · 截面生效中"
+        }
+        if let object = store.selectedObject {
+            return "\(store.mode.rawValue)模式 · \(object.name)\(object.locked ? "（已锁定）" : "")"
+        }
+        return "\(store.mode.rawValue)模式"
     }
 
     private var topBar: some View {
@@ -77,35 +222,37 @@ struct ContentView: View {
             VStack(alignment: .leading, spacing: 1) {
                 Text("立方截面")
                     .font(.title3.weight(.bold))
-                Text("\(store.blocks.count) 块 · \(store.gridSize)×\(store.gridSize) 底板")
+                Text("\(store.objects.count) 个对象 · \(store.totalBlocks) 块")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
             Spacer()
 
-            // 视图切换（分段毛玻璃）
             HStack(spacing: 2) {
                 ForEach(ViewTab.allCases) { item in
                     Button {
-                        withAnimation(.spring(response: 0.32, dampingFraction: 0.85)) { tab = item }
+                        withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) { tab = item }
                     } label: {
                         Group {
                             if sizeClass == .regular {
                                 Label(item.rawValue, systemImage: item.icon)
-                                    .labelStyle(.titleAndIcon)
                             } else {
-                                Label(item.rawValue, systemImage: item.icon)
-                                    .labelStyle(.iconOnly)
+                                Label(item.rawValue, systemImage: item.icon).labelStyle(.iconOnly)
                             }
                         }
                         .font(.subheadline.weight(tab == item ? .semibold : .regular))
-                            .padding(.horizontal, 10)
-                            .frame(minHeight: 40)
-                            .background(tab == item ? Color.accentColor.opacity(0.16) : Color.clear,
-                                        in: Capsule())
-                            .foregroundStyle(tab == item ? Color.accentColor : Color.primary)
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 40)
+                        .background {
+                            if tab == item {
+                                Capsule()
+                                    .fill(Color.accentColor.opacity(0.16))
+                                    .matchedGeometryEffect(id: "tabPill", in: pillNamespace)
+                            }
+                        }
+                        .foregroundStyle(tab == item ? Color.accentColor : Color.primary)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(PressableStyle())
                 }
             }
             .padding(3)
@@ -113,13 +260,15 @@ struct ContentView: View {
             .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08)))
 
             if tab == .scene3D {
-                toolbarButton(icon: "view.3d", label: "等轴测") {
+                toolbarButton(icon: "view.3d", label: "等轴测视角") {
                     isometricRequest += 1
                 }
             }
             toolbarButton(icon: showPanel ? "sidebar.right" : "slider.horizontal.3",
                           label: showPanel ? "收起面板" : "打开面板") {
-                showPanel.toggle()
+                withAnimation(.spring(response: 0.4, dampingFraction: 0.86)) {
+                    showPanel.toggle()
+                }
             }
         }
         .padding(.horizontal, 16)
@@ -134,7 +283,7 @@ struct ContentView: View {
                 .background(.ultraThinMaterial, in: Circle())
                 .overlay(Circle().strokeBorder(Color.primary.opacity(0.08)))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PressableStyle())
         .accessibilityLabel(label)
     }
 
@@ -147,23 +296,34 @@ struct ContentView: View {
                     Text("控制面板").font(.headline)
                     Spacer()
                     Button {
-                        showPanel = false
+                        withAnimation(.spring(response: 0.4, dampingFraction: 0.86)) {
+                            showPanel = false
+                        }
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                             .font(.title3)
                             .foregroundStyle(.secondary)
                             .frame(width: 44, height: 44)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(PressableStyle())
                     .accessibilityLabel("关闭面板")
                 }
 
                 modeCard
-                paletteCard
+                objectsCard
+                if store.selectedObject != nil {
+                    transformCard
+                        .transition(.opacity.combined(with: .move(edge: .top)))
+                }
                 sectionCard
+                paletteCard
+                libraryCard
+                photoCard
                 structureCard
             }
             .padding(16)
+            .animation(.spring(response: 0.4, dampingFraction: 0.88), value: store.objects.count)
+            .animation(.spring(response: 0.4, dampingFraction: 0.88), value: store.selectedObjectID)
         }
         .background(.ultraThinMaterial)
     }
@@ -179,53 +339,450 @@ struct ContentView: View {
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color(uiColor: .secondarySystemGroupedBackground),
-                    in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                    in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous)
+            .strokeBorder(Color.primary.opacity(0.05)))
+        .shadow(color: .black.opacity(0.04), radius: 10, y: 4)
     }
 
+    private func smallButton(icon: String, title: String, tint: Color = .primary,
+                             action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(spacing: 4) {
+                Image(systemName: icon).font(.body.weight(.medium))
+                Text(title).font(.caption.weight(.medium))
+            }
+            .frame(maxWidth: .infinity, minHeight: 54)
+            .background(Color.primary.opacity(0.06),
+                        in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+            .foregroundStyle(tint)
+        }
+        .buttonStyle(PressableStyle())
+    }
+
+    // MARK: 模式（防误触）
+
     private var modeCard: some View {
-        card(title: "编辑模式", icon: "hand.tap.fill") {
-            HStack(spacing: 8) {
+        card(title: "模式（默认查看，不会误改）", icon: "hand.tap.fill") {
+            HStack(spacing: 6) {
                 ForEach(EditMode.allCases) { item in
                     Button {
-                        withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
-                            store.mode = item
+                        withAnimation(.spring(response: 0.35, dampingFraction: 0.82)) {
+                            if item == .sectionPick {
+                                if store.sectionKind.neededPoints == 0 {
+                                    store.beginSectionPicking(kind: .threePoint)
+                                } else {
+                                    store.mode = .sectionPick
+                                }
+                            } else {
+                                store.mode = item
+                            }
                         }
+                        Haptics.tap()
                     } label: {
                         VStack(spacing: 4) {
-                            Image(systemName: item.icon).font(.body)
-                            Text(item.rawValue).font(.caption.weight(.medium))
+                            Image(systemName: item.icon).font(.body.weight(.medium))
+                            Text(item.rawValue).font(.caption2.weight(.semibold))
                         }
-                        .frame(maxWidth: .infinity, minHeight: 52)
-                        .background(store.mode == item ? Color.accentColor : Color.primary.opacity(0.06),
-                                    in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .frame(maxWidth: .infinity, minHeight: 56)
+                        .background {
+                            if store.mode == item {
+                                RoundedRectangle(cornerRadius: 15, style: .continuous)
+                                    .fill(item == .view ? Color.accentColor : Color.orange)
+                                    .matchedGeometryEffect(id: "modePill", in: pillNamespace)
+                                    .shadow(color: (item == .view ? Color.accentColor : Color.orange)
+                                        .opacity(0.35), radius: 8, y: 4)
+                            } else {
+                                RoundedRectangle(cornerRadius: 15, style: .continuous)
+                                    .fill(Color.primary.opacity(0.06))
+                            }
+                        }
                         .foregroundStyle(store.mode == item ? Color.white : Color.primary)
-                        .scaleEffect(store.mode == item ? 1.03 : 1.0)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(PressableStyle())
                 }
             }
-            Text(modeHint)
+            Text(store.mode.hint)
                 .font(.caption)
+                .foregroundStyle(.secondary)
+                .animation(.easeInOut(duration: 0.2), value: store.mode)
+        }
+    }
+
+    // MARK: 对象（立体拼合）
+
+    private var objectsCard: some View {
+        card(title: "多面体对象（立体拼合）", icon: "square.stack.3d.up.fill") {
+            if store.objects.isEmpty {
+                Text("还没有对象，点下面新建，或从图形库载入")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            ForEach(store.objects) { object in
+                objectRow(object)
+            }
+            if store.overlapPairCount > 0 {
+                Label("有 \(store.overlapPairCount) 对方块重叠（估算），拼合时留意",
+                      systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.orange)
+                    .transition(.opacity)
+            }
+            Button {
+                withAnimation(.spring(response: 0.4, dampingFraction: 0.85)) {
+                    store.addObject()
+                }
+                Haptics.tap()
+            } label: {
+                Label("新建对象", systemImage: "plus.circle.fill")
+                    .font(.subheadline.weight(.semibold))
+                    .frame(maxWidth: .infinity, minHeight: 48)
+                    .background(Color.accentColor.opacity(0.14),
+                                in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+                    .foregroundStyle(Color.accentColor)
+            }
+            .buttonStyle(PressableStyle())
+        }
+    }
+
+    private func objectRow(_ object: PolyObject) -> some View {
+        let isSelected = object.id == store.selectedObjectID
+        return HStack(spacing: 10) {
+            Circle()
+                .fill(Palette.color(object.colorIndex))
+                .frame(width: 18, height: 18)
+                .overlay(Circle().strokeBorder(Color.primary.opacity(0.15)))
+            VStack(alignment: .leading, spacing: 1) {
+                Text(object.name)
+                    .font(.subheadline.weight(isSelected ? .semibold : .regular))
+                Text("\(object.blocks.count) 块\(object.locked ? " · 已锁定" : "")")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button {
+                withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
+                    store.setLocked(id: object.id, locked: !object.locked)
+                }
+                Haptics.tap()
+            } label: {
+                Image(systemName: object.locked ? "lock.fill" : "lock.open.fill")
+                    .font(.body.weight(.medium))
+                    .frame(width: 44, height: 44)
+                    .background(object.locked ? Color.orange.opacity(0.18) : Color.primary.opacity(0.06),
+                                in: Circle())
+                    .foregroundStyle(object.locked ? Color.orange : Color.secondary)
+            }
+            .buttonStyle(PressableStyle())
+            .accessibilityLabel(object.locked ? "解锁" : "锁定")
+
+            Menu {
+                Button {
+                    store.selectObject(id: object.id)
+                    renameText = object.name
+                    showRename = true
+                } label: { Label("重命名", systemImage: "pencil") }
+                Button {
+                    withAnimation(.spring(response: 0.4, dampingFraction: 0.85)) {
+                        store.duplicateObject(id: object.id)
+                    }
+                } label: { Label("复制一份", systemImage: "doc.on.doc") }
+                Button {
+                    store.paintWholeObject(id: object.id)
+                } label: { Label("整对象换当前色", systemImage: "paintpalette") }
+                Button(role: .destructive) {
+                    pendingDeleteObjectID = object.id
+                } label: { Label("删除对象", systemImage: "trash") }
+            } label: {
+                Image(systemName: "ellipsis.circle")
+                    .font(.body)
+                    .frame(width: 44, height: 44)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(isSelected ? Color.accentColor.opacity(0.12) : Color.primary.opacity(0.04),
+                    in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous)
+            .strokeBorder(isSelected ? Color.accentColor.opacity(0.55) : Color.clear,
+                          lineWidth: 1.5))
+        .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .onTapGesture {
+            withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+                store.selectObject(id: object.id)
+            }
+        }
+        .transition(.opacity.combined(with: .move(edge: .top)))
+    }
+
+    // MARK: 变换（旋转/翻转/平移/任意角度）
+
+    private var transformCard: some View {
+        card(title: "选中对象变换（锁定也可拼合）", icon: "rotate.3d") {
+            if let object = store.selectedObject {
+                Text("90° 旋转")
+                    .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                HStack(spacing: 8) {
+                    smallButton(icon: "arrow.triangle.2.circlepath", title: "绕 X 轴") {
+                        store.rotate90(objectID: object.id, axis: 0); Haptics.tap()
+                    }
+                    smallButton(icon: "arrow.triangle.2.circlepath", title: "绕 Y 轴") {
+                        store.rotate90(objectID: object.id, axis: 1); Haptics.tap()
+                    }
+                    smallButton(icon: "arrow.triangle.2.circlepath", title: "绕 Z 轴") {
+                        store.rotate90(objectID: object.id, axis: 2); Haptics.tap()
+                    }
+                }
+                Text("镜像翻转")
+                    .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                HStack(spacing: 8) {
+                    smallButton(icon: "arrow.left.and.right", title: "左右翻") {
+                        store.flip(objectID: object.id, axis: 0); Haptics.tap()
+                    }
+                    smallButton(icon: "arrow.up.and.down", title: "上下翻") {
+                        store.flip(objectID: object.id, axis: 1); Haptics.tap()
+                    }
+                    smallButton(icon: "arrow.forward.and.backward", title: "前后翻") {
+                        store.flip(objectID: object.id, axis: 2); Haptics.tap()
+                    }
+                }
+                Text("平移（每步 1 格）")
+                    .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                HStack(spacing: 8) {
+                    smallButton(icon: "arrow.left", title: "左") {
+                        store.translate(objectID: object.id, delta: Vec3(-1, 0, 0)); Haptics.tap()
+                    }
+                    smallButton(icon: "arrow.right", title: "右") {
+                        store.translate(objectID: object.id, delta: Vec3(1, 0, 0)); Haptics.tap()
+                    }
+                    smallButton(icon: "arrow.up", title: "升") {
+                        store.translate(objectID: object.id, delta: Vec3(0, 1, 0)); Haptics.tap()
+                    }
+                    smallButton(icon: "arrow.down", title: "降") {
+                        store.translate(objectID: object.id, delta: Vec3(0, -1, 0)); Haptics.tap()
+                    }
+                    smallButton(icon: "arrow.up.left", title: "后") {
+                        store.translate(objectID: object.id, delta: Vec3(0, 0, -1)); Haptics.tap()
+                    }
+                    smallButton(icon: "arrow.down.right", title: "前") {
+                        store.translate(objectID: object.id, delta: Vec3(0, 0, 1)); Haptics.tap()
+                    }
+                }
+                Text("任意角度姿态（绕质心）")
+                    .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                eulerSlider(object: object, axis: 0, label: "X")
+                eulerSlider(object: object, axis: 1, label: "Y")
+                eulerSlider(object: object, axis: 2, label: "Z")
+                Button {
+                    withAnimation(.spring(response: 0.4, dampingFraction: 0.85)) {
+                        store.resetTransform(objectID: object.id)
+                    }
+                } label: {
+                    Label("重置平移与姿态", systemImage: "arrow.counterclockwise")
+                        .font(.caption.weight(.semibold))
+                        .frame(maxWidth: .infinity, minHeight: 40)
+                }
+                .buttonStyle(PressableStyle())
+            }
+        }
+    }
+
+    private func eulerSlider(object: PolyObject, axis: Int, label: String) -> some View {
+        let binding = Binding<Double>(
+            get: {
+                guard let current = store.object(id: object.id) else { return 0 }
+                switch axis {
+                case 0: return current.euler.x
+                case 1: return current.euler.y
+                default: return current.euler.z
+                }
+            },
+            set: { newValue in
+                guard let current = store.object(id: object.id) else { return }
+                var euler = current.euler
+                switch axis {
+                case 0: euler.x = newValue
+                case 1: euler.y = newValue
+                default: euler.z = newValue
+                }
+                store.setEuler(objectID: object.id, euler: euler)
+            })
+        return HStack(spacing: 10) {
+            Text(label)
+                .font(.caption.weight(.bold))
+                .frame(width: 16)
+            Slider(value: binding, in: -180...180, step: 1)
+                .frame(minHeight: 36)
+            Text("\(Int(binding.wrappedValue))°")
+                .font(.caption.monospacedDigit())
+                .frame(width: 44, alignment: .trailing)
+        }
+    }
+
+    // MARK: 自由截面
+
+    private var sectionCard: some View {
+        card(title: "自由截面", icon: "scissors") {
+            HStack(spacing: 6) {
+                ForEach(SectionKind.allCases) { kind in
+                    Button {
+                        withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+                            switch kind {
+                            case .off:
+                                store.clearSection()
+                            case .threePoint, .twoPoint:
+                                store.beginSectionPicking(kind: kind)
+                            case .axis:
+                                store.sectionKind = .axis
+                                store.sectionOffset = 0
+                                if store.mode == .sectionPick { store.mode = .view }
+                            }
+                        }
+                        Haptics.tap()
+                    } label: {
+                        Text(kind.rawValue)
+                            .font(.caption.weight(store.sectionKind == kind ? .bold : .medium))
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                            .background(store.sectionKind == kind
+                                        ? Color(red: 1, green: 0.32, blue: 0.05)
+                                        : Color.primary.opacity(0.06),
+                                        in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                            .foregroundStyle(store.sectionKind == kind ? Color.white : Color.primary)
+                    }
+                    .buttonStyle(PressableStyle())
+                }
+            }
+
+            switch store.sectionKind {
+            case .off:
+                Text("三点定面：点 3 个顶点/面心任意斜截；两点定面：点 2 点后转角+平行移动找截面。后方实体保留，挡截面的方块只留框架，截面橙红填充。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            case .threePoint, .twoPoint:
+                HStack(spacing: 8) {
+                    Label("已选 \(store.pickedPoints.count)/\(store.sectionKind.neededPoints) 点",
+                          systemImage: "mappin.and.ellipse")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Color(red: 1, green: 0.15, blue: 0.65))
+                    Spacer()
+                    Button("撤销一点") { store.undoLastPick() }
+                        .font(.caption.weight(.semibold))
+                        .frame(minHeight: 36)
+                        .disabled(store.pickedPoints.isEmpty)
+                    Button("重新选点") {
+                        store.beginSectionPicking(kind: store.sectionKind)
+                    }
+                    .font(.caption.weight(.semibold))
+                    .frame(minHeight: 36)
+                }
+                if store.threePointsCollinear {
+                    Label("三点共线，定不出平面，请撤销一点重选",
+                          systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.orange)
+                }
+                if store.sectionKind == .twoPoint {
+                    sliderRow(title: "绕两点连线转角",
+                              value: $store.sectionAngle, range: 0...180, step: 1,
+                              format: "%.0f°")
+                }
+                sliderRow(title: "截面平行移动",
+                          value: $store.sectionOffset, range: -6...6, step: 0.05,
+                          format: "%+.2f")
+                sectionCommonControls
+            case .axis:
+                Picker("平面方向", selection: $store.axisChoice) {
+                    Text("X 平面").tag(0)
+                    Text("Y 平面").tag(1)
+                    Text("Z 平面").tag(2)
+                }
+                .pickerStyle(.segmented)
+                .frame(minHeight: 44)
+                sliderRow(title: "平面位置",
+                          value: $store.axisPosition,
+                          range: 0...Double(max(store.gridSize, 10)), step: 0.25,
+                          format: "%.2f")
+                sectionCommonControls
+            }
+        }
+    }
+
+    private var sectionCommonControls: some View {
+        VStack(spacing: 8) {
+            HStack(spacing: 8) {
+                Button {
+                    withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+                        store.flipSide.toggle()
+                    }
+                    Haptics.tap()
+                } label: {
+                    Label("翻转保留侧", systemImage: "arrow.left.arrow.right")
+                        .font(.caption.weight(.semibold))
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .background(store.flipSide
+                                    ? Color(red: 1, green: 0.32, blue: 0.05).opacity(0.16)
+                                    : Color.primary.opacity(0.06),
+                                    in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                        .foregroundStyle(store.flipSide
+                                         ? Color(red: 1, green: 0.32, blue: 0.05)
+                                         : Color.primary)
+                }
+                .buttonStyle(PressableStyle())
+
+                Button {
+                    withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+                        store.clearSection()
+                    }
+                } label: {
+                    Label("清除截面", systemImage: "xmark.circle")
+                        .font(.caption.weight(.semibold))
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .background(Color.primary.opacity(0.06),
+                                    in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                        .foregroundStyle(.primary)
+                }
+                .buttonStyle(PressableStyle())
+            }
+            Toggle(isOn: $store.showSectionPlane) {
+                Label("显示半透明截面平面", systemImage: "square.on.square.dashed")
+                    .font(.subheadline)
+            }
+            .frame(minHeight: 44)
+            Text("橙红填充即真实截面多边形；前方方块只剩框架，后方保持实体。")
+                .font(.caption2)
                 .foregroundStyle(.secondary)
         }
     }
 
-    private var modeHint: String {
-        switch store.mode {
-        case .build: return "点底板或立方体顶面加块，长按删块，单指旋转、双指缩放"
-        case .paint: return "点已有立方体，改成当前选中的颜色"
-        case .erase: return "点立方体删除它"
+    private func sliderRow(title: String, value: Binding<Double>,
+                           range: ClosedRange<Double>, step: Double,
+                           format: String) -> some View {
+        VStack(spacing: 2) {
+            HStack {
+                Text(title).font(.subheadline)
+                Spacer()
+                Text(String(format: format, value.wrappedValue))
+                    .font(.subheadline.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(Color(red: 1, green: 0.32, blue: 0.05))
+            }
+            Slider(value: value, in: range, step: step)
+                .tint(Color(red: 1, green: 0.32, blue: 0.05))
+                .frame(minHeight: 40)
         }
     }
+
+    // MARK: 颜色
 
     private var paletteCard: some View {
         card(title: "颜色", icon: "paintpalette.fill") {
             LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 5), spacing: 10) {
                 ForEach(0..<Palette.count, id: \.self) { index in
                     Button {
-                        withAnimation(.spring(response: 0.28, dampingFraction: 0.65)) {
+                        withAnimation(.spring(response: 0.3, dampingFraction: 0.6)) {
                             store.selectedColor = index
                         }
+                        Haptics.tap()
                     } label: {
                         Circle()
                             .fill(Palette.color(index))
@@ -236,6 +793,7 @@ struct ContentView: View {
                                         .font(.body.weight(.bold))
                                         .foregroundStyle(.white)
                                         .shadow(radius: 2)
+                                        .transition(.scale.combined(with: .opacity))
                                 }
                             }
                             .overlay {
@@ -245,130 +803,252 @@ struct ContentView: View {
                             }
                             .scaleEffect(store.selectedColor == index ? 1.12 : 1.0)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(PressableStyle())
                     .accessibilityLabel(Palette.names[index])
                 }
             }
             Toggle(isOn: $store.autoColorByLayer) {
-                Label("按层自动配色", systemImage: "square.3.layers.3d")
+                Label("新块按层自动配色", systemImage: "square.3.layers.3d")
                     .font(.subheadline)
             }
             .frame(minHeight: 44)
         }
     }
 
-    private var sectionCard: some View {
-        card(title: "截面", icon: "scissors") {
-            // 轴向选择
-            HStack(spacing: 8) {
-                ForEach(SectionAxis.allCases) { axis in
+    // MARK: 图形库
+
+    private var libraryCard: some View {
+        card(title: "特殊立体图形库", icon: "cube.box.fill") {
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 3), spacing: 8) {
+                ForEach(ShapeLibrary.templates) { template in
                     Button {
-                        withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
-                            store.sectionAxis = axis
+                        withAnimation(.spring(response: 0.4, dampingFraction: 0.85)) {
+                            store.addObject(name: template.name,
+                                            blocks: template.make(store.selectedColor))
                         }
+                        Haptics.success()
                     } label: {
-                        Text(axis.rawValue)
-                            .font(.subheadline.weight(store.sectionAxis == axis ? .semibold : .regular))
-                            .frame(maxWidth: .infinity, minHeight: 44)
-                            .background(store.sectionAxis == axis
-                                        ? Color(red: 1.0, green: 0.15, blue: 0.65)
-                                        : Color.primary.opacity(0.06),
-                                        in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                            .foregroundStyle(store.sectionAxis == axis ? Color.white : Color.primary)
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-
-            if store.sectionAxis != .none {
-                VStack(spacing: 6) {
-                    HStack {
-                        Text("截面位置")
-                            .font(.subheadline)
-                        Spacer()
-                        Text(String(format: "%.2f", store.sectionPosition))
-                            .font(.subheadline.monospacedDigit().weight(.semibold))
-                            .foregroundStyle(Color(red: 1.0, green: 0.15, blue: 0.65))
-                    }
-                    Slider(value: $store.sectionPosition,
-                           in: 0...Double(store.sectionLimit),
-                           step: 0.25)
-                        .tint(Color(red: 1.0, green: 0.15, blue: 0.65))
-                        .frame(minHeight: 44)
-                    HStack {
-                        Text("停在半块处能看到剖面线截面")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Button("居中") {
-                            withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
-                                store.sectionPosition = Double(store.sectionLimit) / 2 + 0.5
-                            }
+                        VStack(spacing: 4) {
+                            Image(systemName: template.icon)
+                                .font(.title3)
+                                .foregroundStyle(Palette.color(store.selectedColor))
+                            Text(template.name)
+                                .font(.caption.weight(.semibold))
+                            Text(template.note)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
                         }
-                        .font(.caption.weight(.semibold))
-                        .frame(minWidth: 44, minHeight: 32)
+                        .frame(maxWidth: .infinity, minHeight: 76)
+                        .background(Color.primary.opacity(0.05),
+                                    in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+                        .foregroundStyle(.primary)
                     }
+                    .buttonStyle(PressableStyle())
                 }
-
-                Picker("截面另一侧", selection: $store.sectionStyle) {
-                    ForEach(SectionStyle.allCases) { style in
-                        Text(style.rawValue).tag(style)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .frame(minHeight: 44)
-
-                Toggle(isOn: $store.onlySectionLayer) {
-                    Label("只看截面层", systemImage: "square.3.layers.3d.down.right")
-                        .font(.subheadline)
-                }
-                .frame(minHeight: 44)
-            } else {
-                Text("选一个轴向，拖动滑杆移动截面，被切到的块会以品红剖面线高亮")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
             }
+            Text("点任意图形即载入为新对象（当前颜色），可锁定后旋转拼合；三棱柱/四棱锥/楔形为阶梯近似。")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
         }
     }
 
+    // MARK: 拍照生成
+
+    private var photoCard: some View {
+        card(title: "拍照生成立体", icon: "camera.fill") {
+            HStack(spacing: 8) {
+                smallButton(icon: "camera.fill", title: "拍照生成") {
+                    pickerSource = ImagePicker.cameraAvailable ? .camera : .library
+                }
+                smallButton(icon: "photo.on.rectangle", title: "相册选图") {
+                    pickerSource = .library
+                }
+            }
+            Text("端侧分析照片轮廓与明暗，生成方块立体（近似生成，之后可手动修正）。背景越干净、主体越突出，效果越好。")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    // MARK: 结构
+
     private var structureCard: some View {
         card(title: "结构", icon: "building.2.fill") {
-            Stepper(value: $store.gridSize, in: 4...10) {
+            Stepper(value: $store.gridSize, in: 4...12) {
                 Label("底板 \(store.gridSize) × \(store.gridSize)", systemImage: "square.grid.3x3")
                     .font(.subheadline)
             }
             .frame(minHeight: 44)
-
             HStack(spacing: 8) {
-                actionButton(icon: "arrow.uturn.backward", title: "撤销", enabled: store.canUndo) {
-                    store.undo()
+                smallButton(icon: "arrow.uturn.backward", title: "撤销") { store.undo() }
+                    .opacity(store.canUndo ? 1 : 0.4)
+                    .disabled(!store.canUndo)
+                smallButton(icon: "arrow.uturn.forward", title: "重做") { store.redo() }
+                    .opacity(store.canRedo ? 1 : 0.4)
+                    .disabled(!store.canRedo)
+                smallButton(icon: "sparkles", title: "示例") {
+                    withAnimation(.spring(response: 0.4, dampingFraction: 0.85)) {
+                        store.loadExample()
+                    }
                 }
-                actionButton(icon: "arrow.uturn.forward", title: "重做", enabled: store.canRedo) {
-                    store.redo()
-                }
-                actionButton(icon: "sparkles", title: "示例", enabled: true) {
-                    store.loadExample()
-                }
-                actionButton(icon: "trash", title: "清空", enabled: !store.blocks.isEmpty) {
+                smallButton(icon: "trash", title: "清空", tint: .red) {
                     showClearConfirm = true
                 }
             }
         }
     }
+}
 
-    private func actionButton(icon: String, title: String, enabled: Bool,
-                              action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            VStack(spacing: 4) {
-                Image(systemName: icon).font(.body)
-                Text(title).font(.caption.weight(.medium))
+// MARK: - 拍照生成设置页
+
+struct PhotoGenerateSheet: View {
+    @ObservedObject var store: StructureStore
+    let image: UIImage
+    @Environment(\.presentationMode) private var presentationMode
+
+    @State private var style: VoxelStyle = .upright
+    @State private var resolution: Double = 24
+    @State private var maxDepth: Double = 4
+    @State private var threshold: Double = 0.18
+    @State private var invert = false
+    @State private var previewCount: Int = 0
+    @State private var previewToken: Int = 0
+    @State private var generating = false
+
+    private var params: PhotoVoxelizer.Params {
+        PhotoVoxelizer.Params(resolution: Int(resolution),
+                              maxDepth: Int(maxDepth),
+                              threshold: threshold,
+                              invert: invert,
+                              style: style)
+    }
+
+    var body: some View {
+        NavigationView {
+            ScrollView {
+                VStack(spacing: 16) {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(maxHeight: 280)
+                        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous)
+                            .strokeBorder(Color.primary.opacity(0.08)))
+                        .shadow(color: .black.opacity(0.10), radius: 14, y: 6)
+
+                    Picker("生成方式", selection: $style) {
+                        ForEach(VoxelStyle.allCases) { item in
+                            Text(item.rawValue).tag(item)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+
+                    paramSlider(title: "精细度（网格宽）", value: $resolution,
+                                range: 12...32, step: 4, format: "%.0f 格")
+                    paramSlider(title: style == .upright ? "拉伸深度" : "浮雕高度",
+                                value: $maxDepth, range: 1...8, step: 1, format: "%.0f 块")
+                    paramSlider(title: "轮廓灵敏度", value: $threshold,
+                                range: 0.05...0.5, step: 0.01, format: "%.2f")
+
+                    Toggle(isOn: $invert) {
+                        Label("反转前景/背景", systemImage: "circle.lefthalf.filled")
+                            .font(.subheadline)
+                    }
+                    .frame(minHeight: 44)
+
+                    Text("预计生成约 \(previewCount) 块。这是端侧近似生成：按轮廓与明暗拼搭，颜色取照片近似色；生成后可用添加/删除/上色手动修正。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                    Button {
+                        generate()
+                    } label: {
+                        if generating {
+                            ProgressView()
+                                .frame(maxWidth: .infinity, minHeight: 54)
+                        } else {
+                            Label("生成为新对象", systemImage: "cube.box.fill")
+                                .font(.headline)
+                                .frame(maxWidth: .infinity, minHeight: 54)
+                        }
+                    }
+                    .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 17, style: .continuous))
+                    .foregroundStyle(.white)
+                    .buttonStyle(PressableStyle())
+                    .disabled(generating || previewCount == 0)
+                    .opacity(previewCount == 0 ? 0.45 : 1)
+                }
+                .padding(20)
+                .animation(.spring(response: 0.35, dampingFraction: 0.85), value: style)
             }
-            .frame(maxWidth: .infinity, minHeight: 52)
-            .background(Color.primary.opacity(0.06),
-                        in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .foregroundStyle(enabled ? Color.primary : Color.secondary.opacity(0.5))
+            .navigationTitle("拍照生成立体")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { presentationMode.wrappedValue.dismiss() }
+                }
+            }
         }
-        .buttonStyle(.plain)
-        .disabled(!enabled)
+        .navigationViewStyle(.stack)
+        .onAppear { refreshPreview() }
+        .onChange(of: style) { _ in refreshPreview() }
+        .onChange(of: resolution) { _ in refreshPreview() }
+        .onChange(of: maxDepth) { _ in refreshPreview() }
+        .onChange(of: threshold) { _ in refreshPreview() }
+        .onChange(of: invert) { _ in refreshPreview() }
+    }
+
+    private func paramSlider(title: String, value: Binding<Double>,
+                             range: ClosedRange<Double>, step: Double,
+                             format: String) -> some View {
+        VStack(spacing: 2) {
+            HStack {
+                Text(title).font(.subheadline)
+                Spacer()
+                Text(String(format: format, value.wrappedValue))
+                    .font(.subheadline.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(Color.accentColor)
+            }
+            Slider(value: value, in: range, step: step)
+                .frame(minHeight: 40)
+        }
+    }
+
+    private func refreshPreview() {
+        previewToken += 1
+        let token = previewToken
+        let currentParams = params
+        let source = image
+        DispatchQueue.global(qos: .userInitiated).async {
+            let blocks = PhotoVoxelizer.voxelize(image: source, params: currentParams)
+            DispatchQueue.main.async {
+                if token == previewToken {
+                    previewCount = blocks.count
+                }
+            }
+        }
+    }
+
+    private func generate() {
+        generating = true
+        let currentParams = params
+        let source = image
+        DispatchQueue.global(qos: .userInitiated).async {
+            let blocks = PhotoVoxelizer.voxelize(image: source, params: currentParams)
+            DispatchQueue.main.async {
+                generating = false
+                if blocks.isEmpty {
+                    store.toast = "没识别出轮廓，调一下灵敏度或换张背景干净的照片"
+                } else {
+                    withAnimation(.spring(response: 0.4, dampingFraction: 0.85)) {
+                        store.addObject(name: "拍照生成", blocks: blocks)
+                    }
+                    Haptics.success()
+                }
+                presentationMode.wrappedValue.dismiss()
+            }
+        }
     }
 }
