@@ -76,6 +76,9 @@ struct PolyObject: Identifiable, Codable, Equatable {
     var colorIndex: Int
     var locked: Bool
     var blocks: [CubeBlock]
+    /// 曲面体参数（圆柱/球/圆台/圆环/空心管道）；nil 为方块对象。
+    /// 可选字段，旧存档无此键可正常解码（安全兼容）。
+    var curved: CurvedSpec?
     /// 世界坐标平移量（单位：方块边长）
     var offset: Vec3
     /// 任意角度姿态（度，绕对象质心旋转）
@@ -87,12 +90,18 @@ struct PolyObject: Identifiable, Codable, Equatable {
         self.colorIndex = colorIndex
         self.locked = false
         self.blocks = blocks
+        self.curved = nil
         self.offset = .zero
         self.euler = .zero
     }
 
     /// 质心（局部坐标，方块中心平均）
+    var isCurved: Bool { curved != nil }
     var centroid: Vec3 {
+        if let curved {
+            // 曲面体锚点：底板中央上方，几何中心落在锚点处
+            return Vec3(5, curved.anchorHeight, 5)
+        }
         guard !blocks.isEmpty else { return Vec3(0.5, 0.5, 0.5) }
         let sum = blocks.reduce(Vec3.zero) { $0 + $1.localCenter }
         return sum / Double(blocks.count)
@@ -182,6 +191,51 @@ private struct SavedStateV1: Codable {
     var gridSize: Int
 }
 
+/// 对象位姿（拼合动画的起点/终点）
+struct ObjectPose: Codable, Equatable {
+    var offset: Vec3
+    var euler: Vec3
+}
+
+/// 相机位姿（题卡保存/恢复视角用）
+struct CameraPose: Codable, Equatable {
+    var position: Vec3
+    var qw: Double
+    var qx: Double
+    var qy: Double
+    var qz: Double
+}
+
+/// 截面状态快照（题卡保存/恢复用）
+struct SectionState: Codable, Equatable {
+    var kindRaw: String
+    var pickedPoints: [Vec3]
+    var pickedPointOwners: [UUID?]
+    var offset: Double
+    var angle: Double
+    var axisChoice: Int
+    var axisPosition: Double
+    var flipSide: Bool
+    var showPlane: Bool
+}
+
+/// 题卡：当前立体（多对象+曲面体）+ 截面 + 相机视角 + 名称/来源备注
+struct SavedCard: Identifiable, Codable, Equatable {
+    var id: UUID
+    var name: String
+    var note: String
+    var createdAt: Date
+    var objects: [PolyObject]
+    var gridSize: Int
+    var selectedObjectID: UUID?
+    var section: SectionState
+    var camera: CameraPose?
+
+    var objectCount: Int { objects.count }
+    var blockCount: Int { objects.reduce(0) { $0 + $1.blocks.count } }
+    var hasSection: Bool { section.kindRaw != SectionKind.off.rawValue }
+}
+
 // MARK: - 状态存储
 
 final class StructureStore: ObservableObject {
@@ -207,6 +261,9 @@ final class StructureStore: ObservableObject {
         didSet { revision += 1 }
     }
     @Published private(set) var pickedPoints: [Vec3] = []
+    /// 每个截面选点所属对象（点在底板上为 nil），与 pickedPoints 一一对应；
+    /// 删除对象/清空/撤销时据此同步清理，杜绝无物体却残留截面点
+    @Published private(set) var pickedPointOwners: [UUID?] = []
     /// 截面平行移动量（沿法向，单位：方块边长）
     @Published var sectionOffset: Double = 0 {
         didSet { revision += 1 }
@@ -235,6 +292,43 @@ final class StructureStore: ObservableObject {
     /// 每次可见状态变化 +1，SceneKit 层据此增量同步
     @Published private(set) var revision: Int = 0
 
+    // MARK: 拼合动画状态
+    /// 演示中（编辑禁用，相机可转）；进度 0=分散起点，1=拼合完成
+    @Published private(set) var assemblyActive = false
+    @Published var assemblyPlaying = false
+    @Published var assemblyProgress: Double = 0
+    /// 播放速度倍率（0.25~2.5）
+    @Published var assemblySpeed: Double = 1.0
+    /// 每次开始演示 +1，SceneKit 层据此识别新会话
+    @Published private(set) var assemblySession: Int = 0
+    private(set) var assemblyStartPoses: [UUID: ObjectPose] = [:]
+    private(set) var assemblyEndPoses: [UUID: ObjectPose] = [:]
+    private(set) var assemblyOrder: [UUID] = []
+    /// 用户手动保存的分散起点（可选；无则自动散开）
+    @Published private(set) var capturedStartPoses: [UUID: ObjectPose] = [:]
+    var hasCapturedStart: Bool { !capturedStartPoses.isEmpty }
+    /// 1 倍速下整段时长（秒）
+    let assemblyDuration: Double = 3.2
+
+    // MARK: 题卡
+    @Published private(set) var cards: [SavedCard] = []
+    /// 相机捕获请求计数（保存题卡时 SceneKit 层回填当前相机位姿）
+    @Published private(set) var cameraCaptureRequest: Int = 0
+    /// 相机恢复请求计数 + 目标位姿（打开题卡时）
+    @Published private(set) var cameraRestoreRequest: Int = 0
+    private(set) var cameraRestorePose: CameraPose?
+    private var pendingCardName: String?
+    private var pendingCardNote: String = ""
+
+    /// 滑杆连续拖动中（截面/姿态/尺寸）：SceneKit 层据此粗采样+节流同步，
+    /// 松手后精细重算一次。拖动中不写盘（保存已防抖）。
+    private(set) var continuousDragActive = false
+    func beginContinuousDrag() { continuousDragActive = true }
+    func endContinuousDrag() {
+        continuousDragActive = false
+        revision += 1 // 松手精细化重算截面填充
+    }
+
     /// 下一次 SceneKit 同步的补间时长（秒）；0 = 直接跟手（滑杆类连续变化）
     private(set) var pendingAnimation: Double = 0
     func markAnimated(_ duration: Double) {
@@ -248,6 +342,62 @@ final class StructureStore: ObservableObject {
     private struct Snapshot {
         var objects: [PolyObject]
         var selectedObjectID: UUID?
+        // 截面状态一并入快照，撤销/重做后截面与物体严格一致
+        var sectionKind: SectionKind
+        var pickedPoints: [Vec3]
+        var pickedPointOwners: [UUID?]
+        var sectionOffset: Double
+        var sectionAngle: Double
+        var axisChoice: Int
+        var axisPosition: Double
+        var flipSide: Bool
+    }
+    private func makeSnapshot() -> Snapshot {
+        Snapshot(objects: objects, selectedObjectID: selectedObjectID,
+                 sectionKind: sectionKind, pickedPoints: pickedPoints,
+                 pickedPointOwners: pickedPointOwners,
+                 sectionOffset: sectionOffset, sectionAngle: sectionAngle,
+                 axisChoice: axisChoice, axisPosition: axisPosition,
+                 flipSide: flipSide)
+    }
+    private func restoreSnapshot(_ snap: Snapshot) {
+        objects = snap.objects
+        selectedObjectID = snap.selectedObjectID
+        sectionKind = snap.sectionKind
+        pickedPoints = snap.pickedPoints
+        pickedPointOwners = snap.pickedPointOwners
+        sectionOffset = snap.sectionOffset
+        sectionAngle = snap.sectionAngle
+        axisChoice = snap.axisChoice
+        axisPosition = snap.axisPosition
+        flipSide = snap.flipSide
+        validateSectionConsistency()
+    }
+    /// 截面一致性校验（删除/清空/撤销/重做后调用）：
+    /// 无对象、或选点所属对象已不存在时，截面选点/平面/填充整体重置，
+    /// 不留孤立标记。返回是否发生了重置。
+    @discardableResult
+    func validateSectionConsistency() -> Bool {
+        let hasSolid = objects.contains { $0.isCurved || !$0.blocks.isEmpty }
+        let ownerGone = pickedPointOwners.contains { owner in
+            guard let owner else { return false }
+            // 所属对象已删除，或已被删空（无方块且非曲面体），都算依附消失
+            guard let object = objects.first(where: { $0.id == owner }) else { return true }
+            return !object.isCurved && object.blocks.isEmpty
+        }
+        guard !hasSolid || ownerGone else { return false }
+        if sectionKind == .off && pickedPoints.isEmpty { return false }
+        resetSectionState()
+        return true
+    }
+    private func resetSectionState() {
+        sectionKind = .off
+        pickedPoints = []
+        pickedPointOwners = []
+        sectionOffset = 0
+        sectionAngle = 0
+        flipSide = false
+        if mode == .sectionPick { mode = .view }
     }
     private var undoStack: [Snapshot] = []
     private var redoStack: [Snapshot] = []
@@ -255,6 +405,7 @@ final class StructureStore: ObservableObject {
 
     init() {
         load()
+        loadCards()
         if objects.isEmpty {
             objects = [Self.exampleObject(gridSize: gridSize)]
             selectedObjectID = objects.first?.id
@@ -342,18 +493,28 @@ final class StructureStore: ObservableObject {
         return (b - a).cross(c - a).length <= 1e-6
     }
 
-    private var overlapCacheKey: String = ""
+    private var overlapCacheKey: Int = 0
     private var overlapCacheValue: Int = 0
+    private var overlapCacheValid = false
 
     /// 对象间重叠的方块对数（估算：世界中心距 < 0.85 视为重叠），带指纹缓存
     var overlapPairCount: Int {
-        var fingerprint = ""
+        // 整数哈希指纹（避免每次 SwiftUI 重绘拼大字符串，滑杆拖动时尤甚）
+        var hasher = Hasher()
         for object in objects {
-            var sum = 0
-            for block in object.blocks { sum += block.x * 3 + block.y * 5 + block.z * 7 }
-            fingerprint += "\(object.id.uuidString)|\(object.blocks.count)|\(sum)|\(object.offset)|\(object.euler);"
+            hasher.combine(object.id)
+            hasher.combine(object.blocks.count)
+            for block in object.blocks {
+                hasher.combine(block.x); hasher.combine(block.y); hasher.combine(block.z)
+            }
+            hasher.combine(object.offset); hasher.combine(object.euler)
+            hasher.combine(object.curved?.kind.rawValue)
+            hasher.combine(object.curved?.radius)
+            hasher.combine(object.curved?.secondaryRadius)
+            hasher.combine(object.curved?.height)
         }
-        if fingerprint == overlapCacheKey { return overlapCacheValue }
+        let fingerprint = hasher.finalize()
+        if overlapCacheValid && fingerprint == overlapCacheKey { return overlapCacheValue }
         var centers: [(objectID: UUID, center: Vec3)] = []
         for object in objects {
             for center in worldCenters(object: object) {
@@ -385,7 +546,26 @@ final class StructureStore: ObservableObject {
                 }
             }
         }
+        // 曲面体参与重叠估算（包围球近似）：与他对象方块中心/曲面体中心比距
+        let curvedObjects = objects.filter { $0.isCurved }
+        for curvedObject in curvedObjects {
+            guard let spec = curvedObject.curved else { continue }
+            let center = objectNodePosition(curvedObject)
+            for item in centers where item.objectID != curvedObject.id {
+                if (item.center - center).length < spec.boundingRadius + 0.5 {
+                    count += 1
+                }
+            }
+            for other in curvedObjects where other.id.uuidString > curvedObject.id.uuidString {
+                guard let otherSpec = other.curved else { continue }
+                if (objectNodePosition(other) - center).length
+                    < spec.boundingRadius + otherSpec.boundingRadius {
+                    count += 1
+                }
+            }
+        }
         overlapCacheKey = fingerprint
+        overlapCacheValid = true
         overlapCacheValue = count
         return count
     }
@@ -393,7 +573,7 @@ final class StructureStore: ObservableObject {
     // MARK: 撤销/保存基础设施
 
     private func pushUndo() {
-        undoStack.append(Snapshot(objects: objects, selectedObjectID: selectedObjectID))
+        undoStack.append(makeSnapshot())
         if undoStack.count > 80 { undoStack.removeFirst() }
         redoStack.removeAll()
         refreshUndoFlags()
@@ -409,18 +589,16 @@ final class StructureStore: ObservableObject {
     func undo() {
         markAnimated(0.3)
         guard let snap = undoStack.popLast() else { return }
-        redoStack.append(Snapshot(objects: objects, selectedObjectID: selectedObjectID))
-        objects = snap.objects
-        selectedObjectID = snap.selectedObjectID
+        redoStack.append(makeSnapshot())
+        restoreSnapshot(snap)
         refreshUndoFlags()
         bumpAndSave()
     }
     func redo() {
         markAnimated(0.3)
         guard let snap = redoStack.popLast() else { return }
-        undoStack.append(Snapshot(objects: objects, selectedObjectID: selectedObjectID))
-        objects = snap.objects
-        selectedObjectID = snap.selectedObjectID
+        undoStack.append(makeSnapshot())
+        restoreSnapshot(snap)
         refreshUndoFlags()
         bumpAndSave()
     }
@@ -472,12 +650,50 @@ final class StructureStore: ObservableObject {
         toast = "已载入「\(name)」（\(shifted.count) 块）"
     }
 
+    /// 添加曲面体对象（圆柱/球/圆台/圆环/空心管道），与方块对象同级
+    func addCurvedObject(kind: CurvedKind) {
+        pushUndo()
+        var object = PolyObject(name: kind.rawValue,
+                                colorIndex: selectedColor,
+                                blocks: [])
+        object.curved = CurvedSpec.defaults(for: kind)
+        objects.append(object)
+        selectedObjectID = object.id
+        markAnimated(0.3)
+        bumpAndSave()
+        toast = "已添加\(kind.rawValue)，可在面板调尺寸、锁定后拼合"
+    }
+
+    /// 滑杆调曲面体尺寸前调用一次，记入撤销栈（手势开始时）
+    func beginUndoableEdit() {
+        pushUndo()
+    }
+
+    /// 更新曲面体参数（滑杆连续调用，不逐 tick 入撤销栈；锁定拦截）
+    func updateCurvedSpec(id: UUID, spec: CurvedSpec) {
+        guard let idx = objects.firstIndex(where: { $0.id == id }),
+              objects[idx].isCurved else { return }
+        if objects[idx].locked {
+            toast = "「\(objects[idx].name)」已锁定，先解锁再调尺寸"
+            return
+        }
+        objects[idx].curved = spec.clamped
+        revision += 1
+        pendingSaveWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.save() }
+        pendingSaveWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: work)
+    }
+
     func deleteObject(id: UUID) {
         guard objects.contains(where: { $0.id == id }) else { return }
         pushUndo()
         objects.removeAll { $0.id == id }
         if selectedObjectID == id {
             selectedObjectID = objects.first?.id
+        }
+        if validateSectionConsistency() {
+            toast = "对象已删除，依附它的截面点与截面已同步清除"
         }
         markAnimated(0.3)
         bumpAndSave()
@@ -567,6 +783,10 @@ final class StructureStore: ObservableObject {
             toast = "先新建或选中一个对象"
             return
         }
+        if object.isCurved {
+            toast = "曲面体不能加方块；新建方块对象或选中方块对象再搭"
+            return
+        }
         // 计入对象平移的整数部分，使落点大致在点击处
         let localX = cellX - Int(object.offset.x.rounded())
         let localZ = cellZ - Int(object.offset.z.rounded())
@@ -579,6 +799,10 @@ final class StructureStore: ObservableObject {
         guard objects[idx].blocks.contains(where: { $0.id == blockID }) else { return }
         pushUndo()
         objects[idx].blocks.removeAll { $0.id == blockID }
+        // 删空对象/删光全部实体时，截面点与截面同步清理不留孤立标记
+        if validateSectionConsistency() {
+            toast = "物体已删空，截面点与截面已同步清除"
+        }
         markAnimated(0.18)
         bumpAndSave()
     }
@@ -597,8 +821,10 @@ final class StructureStore: ObservableObject {
         pushUndo()
         objects = []
         selectedObjectID = nil
+        resetSectionState()
         markAnimated(0.3)
         bumpAndSave()
+        toast = "已清空全部对象，截面点与截面已同步清除"
     }
 
     func loadExample() {
@@ -636,8 +862,20 @@ final class StructureStore: ObservableObject {
     /// 绕轴 90° 旋转（改方块整数坐标；先绕原点精确旋转保持整数格，
     /// 再整数平移使包围盒中心回到原位附近，位置不跳）
     func rotate90(objectID: UUID, axis: Int) {
-        guard let idx = objects.firstIndex(where: { $0.id == objectID }),
-              !objects[idx].blocks.isEmpty else { return }
+        guard let idx = objects.firstIndex(where: { $0.id == objectID }) else { return }
+        if objects[idx].isCurved {
+            // 曲面体绕轴 90°：累加姿态角（节点补间动画）
+            pushUndo()
+            switch axis {
+            case 0: objects[idx].euler.x += 90
+            case 1: objects[idx].euler.y += 90
+            default: objects[idx].euler.z += 90
+            }
+            markAnimated(0.35)
+            bumpAndSave()
+            return
+        }
+        guard !objects[idx].blocks.isEmpty else { return }
         pushUndo()
         let blocks = objects[idx].blocks
         func center(_ values: [Int]) -> Double {
@@ -669,8 +907,21 @@ final class StructureStore: ObservableObject {
 
     /// 镜像翻转（axis: 0=左右 1=上下 2=前后）
     func flip(objectID: UUID, axis: Int) {
-        guard let idx = objects.firstIndex(where: { $0.id == objectID }),
-              !objects[idx].blocks.isEmpty else { return }
+        guard let idx = objects.firstIndex(where: { $0.id == objectID }) else { return }
+        if objects[idx].isCurved {
+            // 曲面体多为轴对称：镜像等效为绕垂直轴转 180°
+            // （圆台上下翻即倒置，圆柱/球/圆环/管道外观不变但姿态记录）
+            pushUndo()
+            switch axis {
+            case 0: objects[idx].euler.z += 180
+            case 1: objects[idx].euler.x += 180
+            default: objects[idx].euler.x += 180
+            }
+            markAnimated(0.35)
+            bumpAndSave()
+            return
+        }
+        guard !objects[idx].blocks.isEmpty else { return }
         pushUndo()
         let blocks = objects[idx].blocks
         let xs = blocks.map { $0.x }, ys = blocks.map { $0.y }, zs = blocks.map { $0.z }
@@ -723,6 +974,7 @@ final class StructureStore: ObservableObject {
     func beginSectionPicking(kind: SectionKind) {
         sectionKind = kind
         pickedPoints = []
+        pickedPointOwners = []
         sectionOffset = 0
         sectionAngle = 0
         flipSide = false
@@ -734,6 +986,7 @@ final class StructureStore: ObservableObject {
     func clearSection() {
         sectionKind = .off
         pickedPoints = []
+        pickedPointOwners = []
         sectionOffset = 0
         sectionAngle = 0
         flipSide = false
@@ -744,12 +997,13 @@ final class StructureStore: ObservableObject {
     func undoLastPick() {
         guard !pickedPoints.isEmpty else { return }
         pickedPoints.removeLast()
+        if !pickedPointOwners.isEmpty { pickedPointOwners.removeLast() }
         mode = .sectionPick
         revision += 1
     }
 
     /// 吸附到半格网格后加入选点（重复点忽略）；选满自动切回查看模式
-    func addPickedPoint(_ worldPoint: Vec3) {
+    func addPickedPoint(_ worldPoint: Vec3, ownerID: UUID? = nil) {
         let needed = sectionKind.neededPoints
         guard needed > 0, pickedPoints.count < needed else { return }
         let snapped = Vec3((worldPoint.x * 2).rounded() / 2,
@@ -760,6 +1014,7 @@ final class StructureStore: ObservableObject {
             return
         }
         pickedPoints.append(snapped)
+        pickedPointOwners.append(ownerID)
         if pickedPoints.count >= needed {
             if threePointsCollinear {
                 toast = "三点共线定不出平面，撤销一点重选"
@@ -772,6 +1027,224 @@ final class StructureStore: ObservableObject {
             toast = "已选 \(pickedPoints.count)/\(needed) 点"
         }
         revision += 1
+    }
+
+    // MARK: 拼合动画（分散 -> 拼合，自动播放/拖动进度/调速）
+
+    /// 保存当前各对象位姿为分散起点（之后把对象拼到一起再播放）
+    func captureAssemblyStart() {
+        guard !objects.isEmpty else {
+            toast = "还没有对象，先搭好再保存起点"
+            return
+        }
+        capturedStartPoses = Dictionary(uniqueKeysWithValues: objects.map {
+            ($0.id, ObjectPose(offset: $0.offset, euler: $0.euler))
+        })
+        toast = "已保存当前位姿为分散起点，拼好后点「播放拼合动画」"
+        revision += 1
+    }
+
+    func clearCapturedStart() {
+        capturedStartPoses = [:]
+        toast = "已清除手动起点，播放时将自动散开"
+        revision += 1
+    }
+
+    /// 开始拼合演示：终点=当前位姿；起点=手动保存的位姿，
+    /// 没有手动起点（或对象对不上）则按顺序绕圈自动散开并略旋转。
+    /// 默认自动播放；演示期间编辑禁用、截面暂时隐藏，退出后恢复。
+    func startAssemblyAnimation() {
+        guard !objects.isEmpty else {
+            toast = "还没有对象，无法播放拼合动画"
+            return
+        }
+        assemblyEndPoses = Dictionary(uniqueKeysWithValues: objects.map {
+            ($0.id, ObjectPose(offset: $0.offset, euler: $0.euler))
+        })
+        assemblyOrder = objects.map { $0.id }
+        var starts: [UUID: ObjectPose] = [:]
+        for (index, object) in objects.enumerated() {
+            if let captured = capturedStartPoses[object.id] {
+                starts[object.id] = captured
+            } else {
+                // 黄金角绕圈散开，避免对象互相重叠；略抬高并转一个角度，
+                // 拼合时同时落下+转正，过程连贯
+                let angle = Double(index) * 2.399963
+                let radius = objects.count == 1 ? 3.5 : 3.6 + Double(index % 3) * 1.1
+                let scatter = Vec3(cos(angle) * radius,
+                                   0.9 + Double(index % 3) * 0.7,
+                                   sin(angle) * radius)
+                let spin = Vec3(Double((index % 3) - 1) * 18,
+                                Double(index % 2 == 0 ? 42 : -42),
+                                Double((index % 2) * 24 - 12))
+                starts[object.id] = ObjectPose(
+                    offset: object.offset + scatter,
+                    euler: object.euler + spin)
+            }
+        }
+        assemblyStartPoses = starts
+        assemblyProgress = 0
+        assemblyActive = true
+        assemblyPlaying = true
+        assemblySession += 1
+        mode = .view
+        revision += 1
+        toast = "拼合动画播放中，可拖动进度、调速度；编辑已暂停"
+    }
+
+    func toggleAssemblyPlay() {
+        guard assemblyActive else { return }
+        if assemblyPlaying {
+            assemblyPlaying = false
+        } else {
+            if assemblyProgress >= 0.999 { assemblyProgress = 0 }
+            assemblyPlaying = true
+        }
+    }
+
+    func restartAssembly() {
+        guard assemblyActive else { return }
+        assemblyProgress = 0
+        assemblyPlaying = true
+    }
+
+    /// 拖动进度条 scrub（暂停播放，松手不自动续播，由用户点播放）
+    func scrubAssembly(to progress: Double) {
+        guard assemblyActive else { return }
+        assemblyPlaying = false
+        assemblyProgress = min(1, max(0, progress))
+    }
+
+    /// 退出演示，对象平滑回到拼合位姿，截面恢复显示
+    func endAssemblyAnimation() {
+        guard assemblyActive else { return }
+        assemblyActive = false
+        assemblyPlaying = false
+        assemblyProgress = 0
+        markAnimated(0.35)
+        revision += 1
+        toast = "已退出拼合演示"
+    }
+
+    /// 某对象在演示进度 p 下的位姿（逐个错峰入场 + 缓入缓出，连贯丝滑）
+    func assemblyPose(objectID: UUID, progress: Double) -> ObjectPose? {
+        guard let start = assemblyStartPoses[objectID],
+              let end = assemblyEndPoses[objectID] else { return nil }
+        let index = assemblyOrder.firstIndex(of: objectID) ?? 0
+        let count = max(assemblyOrder.count, 1)
+        let stagger = count > 1 ? min(0.09, 0.45 / Double(count)) : 0
+        let span = 1 - stagger * Double(count - 1)
+        let local = min(1, max(0, (progress - stagger * Double(index)) / max(span, 0.1)))
+        // easeInOutCubic
+        let eased = local < 0.5
+            ? 4 * local * local * local
+            : 1 - pow(-2 * local + 2, 3) / 2
+        return ObjectPose(offset: start.offset.lerped(to: end.offset, t: eased),
+                          euler: start.euler.lerped(to: end.euler, t: eased))
+    }
+
+    // MARK: 题卡（保存/打开/删除/重命名，含截面与相机视角）
+
+    private var cardsURL: URL {
+        let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+        return dir.appendingPathComponent("cards-v1.json")
+    }
+
+    private func loadCards() {
+        if let data = try? Data(contentsOf: cardsURL),
+           let decoded = try? JSONDecoder().decode([SavedCard].self, from: data) {
+            cards = decoded.sorted { $0.createdAt > $1.createdAt }
+        }
+    }
+
+    private func saveCards() {
+        if let data = try? JSONEncoder().encode(cards) {
+            try? data.write(to: cardsURL, options: .atomic)
+        }
+    }
+
+    private var currentSectionState: SectionState {
+        SectionState(kindRaw: sectionKind.rawValue,
+                     pickedPoints: pickedPoints,
+                     pickedPointOwners: pickedPointOwners,
+                     offset: sectionOffset, angle: sectionAngle,
+                     axisChoice: axisChoice, axisPosition: axisPosition,
+                     flipSide: flipSide, showPlane: showSectionPlane)
+    }
+
+    /// 保存题卡第一步：记下名称/来源，请求 SceneKit 层回填当前相机位姿；
+    /// 相机回填后由 completeSaveCard 真正落盘（保证视角真实）。
+    func beginSaveCard(name: String, note: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            toast = "题卡名称不能为空"
+            return
+        }
+        guard !objects.isEmpty else {
+            toast = "当前没有对象，先搭好立体再存题卡"
+            return
+        }
+        pendingCardName = trimmed
+        pendingCardNote = note.trimmingCharacters(in: .whitespacesAndNewlines)
+        cameraCaptureRequest += 1
+    }
+
+    /// SceneKit 层捕获到相机位姿后回调，完成题卡保存
+    func completeSaveCard(camera: CameraPose?) {
+        guard let name = pendingCardName else { return }
+        pendingCardName = nil
+        let card = SavedCard(id: UUID(), name: name, note: pendingCardNote,
+                             createdAt: Date(), objects: objects,
+                             gridSize: gridSize, selectedObjectID: selectedObjectID,
+                             section: currentSectionState, camera: camera)
+        cards.insert(card, at: 0)
+        saveCards()
+        toast = "题卡「\(name)」已保存"
+        Haptics.success()
+    }
+
+    /// 打开题卡：恢复对象/截面/相机；先入撤销栈，可撤销回打开前状态
+    func openCard(_ card: SavedCard) {
+        pushUndo()
+        objects = card.objects
+        gridSize = min(12, max(4, card.gridSize))
+        selectedObjectID = card.selectedObjectID.flatMap { id in
+            objects.contains(where: { $0.id == id }) ? id : objects.first?.id
+        } ?? objects.first?.id
+        sectionKind = SectionKind(rawValue: card.section.kindRaw) ?? .off
+        pickedPoints = card.section.pickedPoints
+        pickedPointOwners = card.section.pickedPointOwners
+        sectionOffset = card.section.offset
+        sectionAngle = card.section.angle
+        axisChoice = card.section.axisChoice
+        axisPosition = card.section.axisPosition
+        flipSide = card.section.flipSide
+        showSectionPlane = card.section.showPlane
+        mode = .view
+        validateSectionConsistency()
+        if let camera = card.camera {
+            cameraRestorePose = camera
+            cameraRestoreRequest += 1
+        }
+        markAnimated(0.4)
+        bumpAndSave()
+        toast = "已打开题卡「\(card.name)」（可撤销回到打开前）"
+    }
+
+    func deleteCard(id: UUID) {
+        cards.removeAll { $0.id == id }
+        saveCards()
+        toast = "题卡已删除"
+    }
+
+    func renameCard(id: UUID, name: String, note: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let idx = cards.firstIndex(where: { $0.id == id }) else { return }
+        cards[idx].name = trimmed
+        cards[idx].note = note.trimmingCharacters(in: .whitespacesAndNewlines)
+        saveCards()
+        toast = "题卡已更新"
     }
 
     // MARK: 持久化（v2 格式；读到 v1 自动迁移；损坏则安全重置不崩溃）
