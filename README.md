@@ -103,4 +103,4 @@ upload-artifact。在 GitHub 仓库 Actions 页下载 artifact 即得 IPA。
   按日志修（常见为 XcodeGen 版本差异）。
 - 无第三方依赖；图标为程序绘制的 1024 单图，Xcode 自动缩放各尺寸。
 
-CI 打包：推送到 main 后 GitHub Actions 自动构建未签名 IPA（artifact: CubelingPlus-unsigned-ipa）。重试计数：4（2026-12-26，前 3 次均因 runner 容量/下线未进入编译阶段）。
+CI 打包：推送到 main 后 GitHub Actions 自动构建未签名 IPA（artifact: CubelingPlus-unsigned-ipa）。重试计数：5（2026-12-26，前 4 次均因 runner 容量/下线未进入编译阶段；第 4 次为三机器池竞速，仍未抢到 runner）。
