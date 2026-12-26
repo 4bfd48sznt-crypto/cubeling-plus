@@ -27,6 +27,8 @@ enum Haptics {
 struct CubeSceneView: UIViewRepresentable {
     @ObservedObject var store: StructureStore
     var isometricRequest: Int
+    /// 截面正对视角请求计数（变化时相机平滑转到正对截面）
+    var sectionCameraRequest: Int = 0
 
     func makeCoordinator() -> Coordinator { Coordinator(store: store) }
 
@@ -35,7 +37,7 @@ struct CubeSceneView: UIViewRepresentable {
         view.allowsCameraControl = true
         view.autoenablesDefaultLighting = false
         view.backgroundColor = .clear
-        view.antialiasingMode = .multisampling4X
+        view.antialiasingMode = .multisampling2X // iPad 视网膜下 2x 足够清晰，比 4x 省一半填充开销，拖动更跟手
         view.preferredFramesPerSecond = 60
         view.rendersContinuously = false
         view.isJitteringEnabled = false
@@ -96,6 +98,8 @@ struct CubeSceneView: UIViewRepresentable {
 
     func updateUIView(_ view: SCNView, context: Context) {
         context.coordinator.store = store
+        // 相机/动画请求先于 revision 同步处理（播放/暂停/scrub 不 bump revision）
+        context.coordinator.handleExternalRequests(sectionCameraRequest: sectionCameraRequest)
         context.coordinator.sync(force: false)
         if context.coordinator.lastIsometricRequest != isometricRequest {
             context.coordinator.lastIsometricRequest = isometricRequest
@@ -187,6 +191,171 @@ struct CubeSceneView: UIViewRepresentable {
             return geometry
         }
 
+        // MARK: 曲面体几何/材质
+
+        static func curvedMaterial(color: Int, style: Style) -> SCNMaterial {
+            let mat = SCNMaterial()
+            mat.diffuse.contents = Palette.uiColor(color)
+            mat.lightingModel = .blinn
+            mat.specular.contents = UIColor.white.withAlphaComponent(0.45)
+            mat.shininess = 0.55
+            switch style {
+            case .normal:
+                break
+            case .selected:
+                mat.emission.contents = Palette.uiColor(color).withAlphaComponent(0.28)
+            case .ghost:
+                mat.transparency = 0.10
+                mat.isDoubleSided = true
+                mat.writesToDepthBuffer = false
+                mat.lightingModel = .constant
+            }
+            return mat
+        }
+
+        /// 曲面体几何：原生几何为主，空心管道为 SCNTube 真实空心管
+        static func curvedGeometry(spec: CurvedSpec) -> SCNGeometry {
+            switch spec.kind {
+            case .cylinder:
+                let g = SCNCylinder(radius: CGFloat(spec.radius),
+                                    height: CGFloat(spec.height))
+                g.radialSegmentCount = 72
+                g.heightSegmentCount = 1
+                return g
+            case .sphere:
+                let g = SCNSphere(radius: CGFloat(spec.radius))
+                g.segmentCount = 64
+                g.isGeodesic = false
+                return g
+            case .frustum:
+                let g = SCNCone(topRadius: CGFloat(spec.secondaryRadius),
+                                bottomRadius: CGFloat(spec.radius),
+                                height: CGFloat(spec.height))
+                g.radialSegmentCount = 72
+                g.heightSegmentCount = 1
+                return g
+            case .torus:
+                let g = SCNTorus(ringRadius: CGFloat(spec.radius),
+                                 pipeRadius: CGFloat(spec.secondaryRadius))
+                g.ringSegmentCount = 80
+                g.pipeSegmentCount = 40
+                return g
+            case .pipe:
+                // SCNTube：真实空心管（外壁+内壁+端环面）
+                let g = SCNTube(innerRadius: CGFloat(spec.secondaryRadius),
+                                outerRadius: CGFloat(spec.radius),
+                                height: CGFloat(spec.height))
+                g.radialSegmentCount = 72
+                g.heightSegmentCount = 1
+                return g
+            }
+        }
+
+        /// 曲面体轮廓线（前方/被切时框架呈现）：特征圆 + 纵线，无三角对角线
+        static func curvedOutlineGeometry(spec: CurvedSpec) -> SCNGeometry {
+            var segments: [(Vec3, Vec3)] = []
+            func circle(radius: Double, y: Double, count: Int = 64) {
+                for i in 0..<count {
+                    let a0 = Double(i) / Double(count) * 2 * Double.pi
+                    let a1 = Double(i + 1) / Double(count) * 2 * Double.pi
+                    segments.append((Vec3(cos(a0) * radius, y, sin(a0) * radius),
+                                     Vec3(cos(a1) * radius, y, sin(a1) * radius)))
+                }
+            }
+            func meridian(radiusAt: (Double) -> Double, yRange: (Double, Double), angle: Double) {
+                let steps = 24
+                for i in 0..<steps {
+                    let t0 = Double(i) / Double(steps)
+                    let t1 = Double(i + 1) / Double(steps)
+                    let y0 = yRange.0 + (yRange.1 - yRange.0) * t0
+                    let y1 = yRange.0 + (yRange.1 - yRange.0) * t1
+                    let r0 = radiusAt(t0), r1 = radiusAt(t1)
+                    segments.append((Vec3(cos(angle) * r0, y0, sin(angle) * r0),
+                                     Vec3(cos(angle) * r1, y1, sin(angle) * r1)))
+                }
+            }
+            switch spec.kind {
+            case .cylinder:
+                circle(radius: spec.radius, y: spec.height / 2)
+                circle(radius: spec.radius, y: -spec.height / 2)
+                for k in 0..<8 {
+                    meridian(radiusAt: { _ in spec.radius },
+                             yRange: (-spec.height / 2, spec.height / 2),
+                             angle: Double(k) * Double.pi / 4)
+                }
+            case .sphere:
+                circle(radius: spec.radius, y: 0)
+                for k in 0..<4 {
+                    let a = Double(k) * Double.pi / 4
+                    // 经线圆（竖直平面内）
+                    let steps = 48
+                    for i in 0..<steps {
+                        let t0 = Double(i) / Double(steps) * 2 * Double.pi
+                        let t1 = Double(i + 1) / Double(steps) * 2 * Double.pi
+                        segments.append((
+                            Vec3(cos(a) * cos(t0) * spec.radius, sin(t0) * spec.radius,
+                                 sin(a) * cos(t0) * spec.radius),
+                            Vec3(cos(a) * cos(t1) * spec.radius, sin(t1) * spec.radius,
+                                 sin(a) * cos(t1) * spec.radius)))
+                    }
+                }
+            case .frustum:
+                circle(radius: spec.radius, y: -spec.height / 2)
+                circle(radius: spec.secondaryRadius, y: spec.height / 2)
+                for k in 0..<8 {
+                    meridian(radiusAt: { t in
+                        spec.radius + (spec.secondaryRadius - spec.radius) * t
+                    }, yRange: (-spec.height / 2, spec.height / 2),
+                       angle: Double(k) * Double.pi / 4)
+                }
+            case .torus:
+                circle(radius: spec.radius + spec.secondaryRadius, y: 0)
+                circle(radius: spec.radius - spec.secondaryRadius, y: 0)
+                circle(radius: spec.radius, y: spec.secondaryRadius)
+                circle(radius: spec.radius, y: -spec.secondaryRadius)
+                for k in 0..<8 {
+                    let a = Double(k) * Double.pi / 4
+                    let steps = 32
+                    for i in 0..<steps {
+                        let t0 = Double(i) / Double(steps) * 2 * Double.pi
+                        let t1 = Double(i + 1) / Double(steps) * 2 * Double.pi
+                        segments.append((
+                            Vec3(cos(a) * (spec.radius + cos(t0) * spec.secondaryRadius),
+                                 sin(t0) * spec.secondaryRadius,
+                                 sin(a) * (spec.radius + cos(t0) * spec.secondaryRadius)),
+                            Vec3(cos(a) * (spec.radius + cos(t1) * spec.secondaryRadius),
+                                 sin(t1) * spec.secondaryRadius,
+                                 sin(a) * (spec.radius + cos(t1) * spec.secondaryRadius))))
+                    }
+                }
+            case .pipe:
+                circle(radius: spec.radius, y: spec.height / 2)
+                circle(radius: spec.radius, y: -spec.height / 2)
+                circle(radius: spec.secondaryRadius, y: spec.height / 2)
+                circle(radius: spec.secondaryRadius, y: -spec.height / 2)
+                for k in 0..<8 {
+                    let a = Double(k) * Double.pi / 4
+                    meridian(radiusAt: { _ in spec.radius },
+                             yRange: (-spec.height / 2, spec.height / 2), angle: a)
+                    meridian(radiusAt: { _ in spec.secondaryRadius },
+                             yRange: (-spec.height / 2, spec.height / 2), angle: a)
+                }
+            }
+            var vertices: [SCNVector3] = []
+            var indices: [Int32] = []
+            for (a, b) in segments {
+                let base = Int32(vertices.count)
+                vertices.append(a.scn)
+                vertices.append(b.scn)
+                indices.append(base)
+                indices.append(base + 1)
+            }
+            let geometry = SCNGeometry(
+                sources: [SCNGeometrySource(vertices: vertices)],
+                elements: [SCNGeometryElement(indices: indices, primitiveType: .line)])
+            return geometry
+        }
+
         static let markerGeometry: SCNSphere = {
             let sphere = SCNSphere(radius: 0.1)
             let mat = SCNMaterial()
@@ -208,6 +377,8 @@ struct CubeSceneView: UIViewRepresentable {
         var lastIsometricRequest: Int = 0
 
         private var objectNodes: [UUID: SCNNode] = [:]
+        private var curvedNodes: [UUID: SCNNode] = [:]
+        private var curvedStyles: [UUID: String] = [:]
         private var cubeNodes: [String: SCNNode] = [:]       // "objID:blockID"
         private var dyingNodes: [String: SCNNode] = [:]
         private var nodeStyles: [String: String] = [:]
@@ -221,6 +392,21 @@ struct CubeSceneView: UIViewRepresentable {
         private var pickLineNode: SCNNode?
         private var lastRevision: Int = -1
         private var lastPickCount: Int = 0
+        // 相机请求/拼合动画播放状态
+        private var lastSectionCameraRequest: Int = 0
+        private var lastCameraCaptureRequest: Int = 0
+        private var lastCameraRestoreRequest: Int = 0
+        private var lastAssemblySession: Int = 0
+        private var displayLink: CADisplayLink?
+        private var lastFrameTimestamp: CFTimeInterval = 0
+        private var internalProgress: Double = 0
+        private var lastWrittenProgress: Double = -1
+        // 性能：滑杆拖动同步节流 + 截面被切清单缓存（避免重复分类/查子节点）
+        private var lastSyncUptime: TimeInterval = 0
+        private var pendingSyncWork: DispatchWorkItem?
+        private var cutCubes: [(center: Vec3, rotation: Mat3)] = []
+        private var cutCurved: [(spec: CurvedSpec, center: Vec3, rotation: Mat3)] = []
+        private var edgeNodes: [String: SCNNode] = [:]
 
         init(store: StructureStore) { self.store = store }
 
@@ -239,10 +425,165 @@ struct CubeSceneView: UIViewRepresentable {
             sceneView?.setNeedsDisplay()
         }
 
+        /// 处理相机与拼合动画的外部请求（每次 SwiftUI 更新都检查）
+        func handleExternalRequests(sectionCameraRequest: Int) {
+            if lastSectionCameraRequest != sectionCameraRequest {
+                lastSectionCameraRequest = sectionCameraRequest
+                moveCameraToSectionFaceOn()
+            }
+            if lastCameraCaptureRequest != store.cameraCaptureRequest {
+                lastCameraCaptureRequest = store.cameraCaptureRequest
+                captureCameraForCard()
+            }
+            if lastCameraRestoreRequest != store.cameraRestoreRequest {
+                lastCameraRestoreRequest = store.cameraRestoreRequest
+                if let pose = store.cameraRestorePose {
+                    restoreCamera(pose)
+                }
+            }
+            // 拼合动画会话/播放/scrub
+            if store.assemblyActive {
+                if lastAssemblySession != store.assemblySession {
+                    lastAssemblySession = store.assemblySession
+                    internalProgress = store.assemblyProgress
+                    lastWrittenProgress = store.assemblyProgress
+                    applyAssemblyProgress(internalProgress)
+                } else if abs(store.assemblyProgress - lastWrittenProgress) > 0.0005 {
+                    // 用户拖动进度条 scrub（与播放回写区分）
+                    internalProgress = store.assemblyProgress
+                    lastWrittenProgress = store.assemblyProgress
+                    applyAssemblyProgress(internalProgress)
+                }
+                if store.assemblyPlaying {
+                    startDisplayLinkIfNeeded()
+                } else {
+                    stopDisplayLink()
+                }
+            } else {
+                stopDisplayLink()
+            }
+        }
+
+        /// 一键正对截面：相机平滑转到截面法向方向，看真实截面形状不畸变。
+        /// 从截面前方（框架透明一侧）看过去，橙红截面填充正对镜头。
+        func moveCameraToSectionFaceOn() {
+            guard let cameraNode, let plane = store.currentPlane else {
+                store.toast = "先生成截面，再点正对截面"
+                return
+            }
+            // 目标点：场景中心在截面平面上的投影
+            let sceneCenter = Vec3(0, 2, 0)
+            let target = sceneCenter - plane.normal * plane.signedDistance(to: sceneCenter)
+            let distance = Double(store.gridSize) * 1.55
+            let position = target + plane.normal * distance
+            // 上方向：世界 Y 在截面平面内的投影（截面接近水平时退化用 Z）
+            var up = Vec3.unitY - plane.normal * plane.normal.dot(.unitY)
+            if up.length < 0.2 {
+                up = Vec3.unitZ - plane.normal * plane.normal.dot(.unitZ)
+            }
+            SCNTransaction.begin()
+            SCNTransaction.animationDuration = 0.7
+            SCNTransaction.animationTimingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            cameraNode.position = position.scn
+            cameraNode.look(at: target.scn, up: up.normalized.scn, localFront: SCNVector3(0, 0, -1))
+            SCNTransaction.commit()
+            sceneView?.setNeedsDisplay()
+            Haptics.tap()
+        }
+
+        /// 保存题卡时回填当前相机位姿
+        private func captureCameraForCard() {
+            guard let cameraNode else {
+                store.completeSaveCard(camera: nil)
+                return
+            }
+            let p = cameraNode.presentation.position
+            let o = cameraNode.presentation.orientation
+            let pose = CameraPose(position: Vec3(Double(p.x), Double(p.y), Double(p.z)),
+                                  qw: Double(o.w), qx: Double(o.x),
+                                  qy: Double(o.y), qz: Double(o.z))
+            // 异步回调，避免在视图更新周期内改 Published 状态
+            DispatchQueue.main.async { [weak self] in
+                self?.store.completeSaveCard(camera: pose)
+            }
+        }
+
+        /// 打开题卡时平滑恢复相机视角
+        private func restoreCamera(_ pose: CameraPose) {
+            guard let cameraNode else { return }
+            SCNTransaction.begin()
+            SCNTransaction.animationDuration = 0.7
+            SCNTransaction.animationTimingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            cameraNode.position = pose.position.scn
+            cameraNode.orientation = SCNQuaternion(Float(pose.qx), Float(pose.qy),
+                                                   Float(pose.qz), Float(pose.qw))
+            SCNTransaction.commit()
+            sceneView?.setNeedsDisplay()
+        }
+
+        // MARK: 拼合动画播放（CADisplayLink 60fps 直接驱动节点，不重建场景）
+
+        private func startDisplayLinkIfNeeded() {
+            guard displayLink == nil else { return }
+            lastFrameTimestamp = 0
+            let link = CADisplayLink(target: self, selector: #selector(assemblyFrame(_:)))
+            link.preferredFramesPerSecond = 60
+            link.add(to: .main, forMode: .common)
+            displayLink = link
+        }
+
+        private func stopDisplayLink() {
+            displayLink?.invalidate()
+            displayLink = nil
+        }
+
+        @objc private func assemblyFrame(_ link: CADisplayLink) {
+            guard store.assemblyActive, store.assemblyPlaying else {
+                stopDisplayLink()
+                return
+            }
+            if lastFrameTimestamp == 0 {
+                lastFrameTimestamp = link.timestamp
+                return
+            }
+            let dt = min(link.timestamp - lastFrameTimestamp, 0.05)
+            lastFrameTimestamp = link.timestamp
+            internalProgress += dt * store.assemblySpeed / store.assemblyDuration
+            if internalProgress >= 1 {
+                internalProgress = 1
+                applyAssemblyProgress(1)
+                lastWrittenProgress = 1
+                store.assemblyProgress = 1
+                store.assemblyPlaying = false
+                stopDisplayLink()
+                Haptics.success()
+                return
+            }
+            applyAssemblyProgress(internalProgress)
+            // 进度条回写节流（约每 1% 一次），避免 SwiftUI 60fps 重绘面板
+            if abs(internalProgress - lastWrittenProgress) > 0.01 {
+                lastWrittenProgress = internalProgress
+                store.assemblyProgress = internalProgress
+            }
+        }
+
+        /// 按进度插值所有对象节点位姿（方块与曲面体同路）
+        func applyAssemblyProgress(_ progress: Double) {
+            for object in store.objects {
+                guard let node = objectNodes[object.id],
+                      let pose = store.assemblyPose(objectID: object.id, progress: progress)
+                else { continue }
+                node.position = (store.worldFromLocal(object.centroid) + pose.offset).scn
+                node.orientation = Quat.eulerDegrees(pose.euler).scn
+            }
+            sceneView?.setNeedsDisplay()
+        }
+
         // MARK: 手势（模式分离，防误触）
 
         @objc func handleTap(_ gesture: UITapGestureRecognizer) {
-            guard let view = sceneView else { return }
+            // 拼合演示期间防误触：点按不编辑（相机旋转/缩放仍可用）
+            guard !store.assemblyActive, let view = sceneView else { return }
             let hits = view.hitTest(gesture.location(in: view),
                                     options: [.searchMode: SCNHitTestSearchMode.all.rawValue])
             struct CubeHit {
@@ -253,6 +594,7 @@ struct CubeSceneView: UIViewRepresentable {
                 var worldPoint: Vec3
             }
             var cubeHits: [CubeHit] = []
+            var curvedHits: [(objectID: UUID, key: String, worldPoint: Vec3)] = []
             var floorPoint: Vec3?
             for hit in hits {
                 guard let name = hit.node.name else { continue }
@@ -270,6 +612,14 @@ struct CubeSceneView: UIViewRepresentable {
                                              Double(hit.worldCoordinates.y),
                                              Double(hit.worldCoordinates.z))))
                     }
+                } else if name.hasPrefix("curved:") {
+                    let parts = name.split(separator: ":")
+                    if parts.count == 2, let oid = UUID(uuidString: String(parts[1])) {
+                        curvedHits.append((oid, "curved:\(parts[1])",
+                                           Vec3(Double(hit.worldCoordinates.x),
+                                                Double(hit.worldCoordinates.y),
+                                                Double(hit.worldCoordinates.z))))
+                    }
                 } else if name == "floor", floorPoint == nil {
                     floorPoint = Vec3(Double(hit.worldCoordinates.x),
                                       Double(hit.worldCoordinates.y),
@@ -279,6 +629,10 @@ struct CubeSceneView: UIViewRepresentable {
             // 编辑类操作优先命中实体块（穿过幽灵框架点到后面的实体）
             let solidHit = cubeHits.first { lastClassification[$0.key] != .front && lastClassification[$0.key] != .cut }
             let editHit = solidHit ?? cubeHits.first
+            let solidCurvedHit = curvedHits.first {
+                lastClassification[$0.key] != .front && lastClassification[$0.key] != .cut
+            }
+            let curvedHit = solidCurvedHit ?? curvedHits.first
 
             switch store.mode {
             case .view:
@@ -286,9 +640,16 @@ struct CubeSceneView: UIViewRepresentable {
                 if let hit = editHit {
                     store.selectObject(id: hit.objectID)
                     Haptics.tap()
+                } else if let hit = curvedHit {
+                    store.selectObject(id: hit.objectID)
+                    Haptics.tap()
                 }
             case .add:
-                if let hit = editHit, let object = store.object(id: hit.objectID),
+                if editHit == nil, let hit = curvedHit {
+                    store.selectObject(id: hit.objectID)
+                    store.toast = "曲面体不能加方块，可调尺寸/锁定/变换拼合"
+                    Haptics.tap()
+                } else if let hit = editHit, let object = store.object(id: hit.objectID),
                    let block = object.blocks.first(where: { $0.id == hit.blockID }) {
                     // 世界法向 -> 对象局部法向，取主导轴，在该面外侧加块
                     let local = object.rotation.applyTranspose(hit.worldNormal)
@@ -311,19 +672,31 @@ struct CubeSceneView: UIViewRepresentable {
                 if let hit = editHit {
                     store.removeBlock(objectID: hit.objectID, blockID: hit.blockID)
                     Haptics.tap()
+                } else if let hit = curvedHit {
+                    // 防误删：曲面体整对象删除走对象菜单二次确认
+                    store.selectObject(id: hit.objectID)
+                    store.toast = "曲面体请在对象列表菜单里删除（防误删）"
+                    Haptics.tap()
                 }
             case .paint:
                 if let hit = editHit {
                     store.paintBlock(objectID: hit.objectID, blockID: hit.blockID)
                     Haptics.tap()
+                } else if let hit = curvedHit {
+                    store.paintWholeObject(id: hit.objectID)
+                    Haptics.tap()
                 }
             case .sectionPick:
-                // 选点取最近的命中表面（幽灵框架的表面点同样有效）
+                // 选点取最近的命中表面（幽灵框架的表面点同样有效），
+                // 记录所属对象，删除该对象时选点同步清理
                 if let hit = cubeHits.first {
-                    store.addPickedPoint(hit.worldPoint)
+                    store.addPickedPoint(hit.worldPoint, ownerID: hit.objectID)
+                    Haptics.tap()
+                } else if let hit = curvedHit {
+                    store.addPickedPoint(hit.worldPoint, ownerID: hit.objectID)
                     Haptics.tap()
                 } else if let point = floorPoint {
-                    store.addPickedPoint(Vec3(point.x, 0, point.z))
+                    store.addPickedPoint(Vec3(point.x, 0, point.z), ownerID: nil)
                     Haptics.tap()
                 }
             }
@@ -334,6 +707,25 @@ struct CubeSceneView: UIViewRepresentable {
         func sync(force: Bool) {
             guard worldNode != nil else { return }
             if !force && store.revision == lastRevision { return }
+            // 滑杆连续拖动节流：场景同步最多约 30fps，尾帧由定时补上，
+            // 避免每 tick 全量分类+重建截面几何造成拖动卡顿
+            if !force && store.continuousDragActive {
+                let now = ProcessInfo.processInfo.systemUptime
+                if now - lastSyncUptime < 1.0 / 30.0 {
+                    if pendingSyncWork == nil {
+                        let work = DispatchWorkItem { [weak self] in
+                            self?.pendingSyncWork = nil
+                            self?.sync(force: false)
+                        }
+                        pendingSyncWork = work
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.034, execute: work)
+                    }
+                    return
+                }
+            }
+            pendingSyncWork?.cancel()
+            pendingSyncWork = nil
+            lastSyncUptime = ProcessInfo.processInfo.systemUptime
             lastRevision = store.revision
             let duration = store.consumeAnimationDuration()
 
@@ -348,8 +740,19 @@ struct CubeSceneView: UIViewRepresentable {
             syncObjectsAndCubes(animateNew: duration > 0)
             SCNTransaction.commit()
 
-            updateSectionVisuals()
-            updatePickMarkers()
+            if store.assemblyActive {
+                // 演示期间截面/选点标记暂时隐藏（对象在移动，截面无意义），
+                // 节点位姿由动画进度驱动，退出后 sync 恢复
+                sectionFillNode?.isHidden = true
+                sectionOutlineNode?.isHidden = true
+                sectionPlaneNode?.isHidden = true
+                markerNodes.forEach { $0.isHidden = true }
+                pickLineNode?.isHidden = true
+                applyAssemblyProgress(internalProgress)
+            } else {
+                updateSectionVisuals()
+                updatePickMarkers()
+            }
             sceneView?.setNeedsDisplay()
         }
 
@@ -362,7 +765,10 @@ struct CubeSceneView: UIViewRepresentable {
             let plane = store.currentPlane
             var seenObjects = Set<UUID>()
             var seenCubes = Set<String>()
+            var seenCurved = Set<UUID>()
             var classification: [String: SectionClass] = [:]
+            cutCubes = []
+            cutCurved = []
 
             for object in store.objects {
                 seenObjects.insert(object.id)
@@ -394,6 +800,10 @@ struct CubeSceneView: UIViewRepresentable {
                         cls = SectionMath.classify(center: center, rotation: rotation, plane: plane)
                     }
                     classification[k] = cls
+                    if cls == .cut {
+                        let center = nodeOrigin + rotation.apply(block.localCenter - centroid)
+                        cutCubes.append((center, rotation))
+                    }
 
                     let style: String
                     let geometry: SCNBox
@@ -440,7 +850,77 @@ struct CubeSceneView: UIViewRepresentable {
                         nodeStyles[k] = style
                     }
                     node.renderingOrder = (cls == .behind) ? 0 : 5
-                    updateEdgeChild(of: node, cls: cls, color: color)
+                    updateEdgeChild(of: node, key: k, cls: cls, color: color)
+                }
+
+                // 曲面体对象（与方块同级，参与截面分类）
+                if let spec = object.curved {
+                    seenCurved.insert(object.id)
+                    let ckey = "curved:\(object.id.uuidString)"
+                    var cls: SectionClass = .behind
+                    if let plane {
+                        cls = CurvedSectionMath.classify(spec: spec, center: nodeOrigin,
+                                                         rotation: rotation, plane: plane)
+                    }
+                    classification[ckey] = cls
+                    if cls == .cut {
+                        cutCurved.append((spec, nodeOrigin, rotation))
+                    }
+                    let color = ((object.colorIndex % Palette.count) + Palette.count) % Palette.count
+                    let styleName: String
+                    let style: SharedAssets.Style
+                    switch cls {
+                    case .behind:
+                        style = isSelected ? .selected : .normal
+                        styleName = isSelected ? "sel" : "nor"
+                    case .front, .cut:
+                        style = .ghost
+                        styleName = "gho"
+                    }
+                    let fingerprint = "\(spec.kind.rawValue)|\(spec.radius)|\(spec.secondaryRadius)|\(spec.height)|\(color)|\(styleName)|\(cls == .cut)"
+                    let node: SCNNode
+                    if let existing = curvedNodes[object.id] {
+                        node = existing
+                    } else {
+                        node = SCNNode()
+                        node.name = ckey
+                        objectNode.addChildNode(node)
+                        curvedNodes[object.id] = node
+                        if animateNew {
+                            node.scale = SCNVector3(0.01, 0.01, 0.01)
+                            let pop = SCNAction.scale(to: 1.0, duration: 0.3)
+                            pop.timingMode = .easeOut
+                            node.runAction(pop)
+                        }
+                    }
+                    if node.parent !== objectNode {
+                        node.removeFromParentNode()
+                        objectNode.addChildNode(node)
+                    }
+                    node.position = SCNVector3(0, 0, 0)
+                    if curvedStyles[object.id] != fingerprint {
+                        let geometry = SharedAssets.curvedGeometry(spec: spec)
+                        geometry.materials = [SharedAssets.curvedMaterial(color: color, style: style)]
+                        node.geometry = geometry
+                        curvedStyles[object.id] = fingerprint
+                        // 前方/被切：特征轮廓线框架（被切用品红）
+                        node.childNode(withName: "curved-edge", recursively: false)?
+                            .removeFromParentNode()
+                        if cls != .behind {
+                            let outline = SharedAssets.curvedOutlineGeometry(spec: spec)
+                            let lineMat = SCNMaterial()
+                            lineMat.diffuse.contents = cls == .cut
+                                ? Palette.pickMarker
+                                : Palette.uiColor(color).darker(by: 0.3)
+                            lineMat.lightingModel = .constant
+                            outline.materials = [lineMat]
+                            let edgeNode = SCNNode(geometry: outline)
+                            edgeNode.name = "curved-edge"
+                            edgeNode.renderingOrder = 6
+                            node.addChildNode(edgeNode)
+                        }
+                    }
+                    node.renderingOrder = (cls == .behind) ? 0 : 5
                 }
             }
 
@@ -448,6 +928,7 @@ struct CubeSceneView: UIViewRepresentable {
             for (k, node) in cubeNodes where !seenCubes.contains(k) {
                 cubeNodes.removeValue(forKey: k)
                 nodeStyles.removeValue(forKey: k)
+                edgeNodes.removeValue(forKey: k)
                 if animateNew {
                     dyingNodes[k] = node
                     let shrink = SCNAction.group([
@@ -463,10 +944,28 @@ struct CubeSceneView: UIViewRepresentable {
                     node.removeFromParentNode()
                 }
             }
+            // 删除消失的曲面体节点
+            for (oid, node) in curvedNodes where !seenCurved.contains(oid) {
+                curvedNodes.removeValue(forKey: oid)
+                curvedStyles.removeValue(forKey: oid)
+                if animateNew {
+                    let shrink = SCNAction.group([
+                        SCNAction.scale(to: 0.01, duration: 0.2),
+                        SCNAction.fadeOut(duration: 0.2)
+                    ])
+                    shrink.timingMode = .easeIn
+                    node.runAction(shrink) { [weak node] in
+                        node?.removeFromParentNode()
+                    }
+                } else {
+                    node.removeFromParentNode()
+                }
+            }
             // 删除消失的对象
             for (oid, node) in objectNodes where !seenObjects.contains(oid) {
                 // 其方块已在上面走消失动画时，对象节点等动画完再移除
                 let hasDying = dyingNodes.keys.contains { $0.hasPrefix(oid.uuidString) }
+                    || node.childNodes.contains { ($0.name ?? "").hasPrefix("curved:") }
                 if hasDying {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
                         node.removeFromParentNode()
@@ -480,21 +979,25 @@ struct CubeSceneView: UIViewRepresentable {
         }
 
         /// 幽灵/被切方块显示框架棱线，被切块用品红棱线
-        private func updateEdgeChild(of node: SCNNode, cls: SectionClass, color: Int) {
-            let existing = node.childNode(withName: "edge", recursively: false)
+        private func updateEdgeChild(of node: SCNNode, key: String, cls: SectionClass, color: Int) {
+            // 棱线节点缓存，避免每 tick 按名查子节点
+            let existing = edgeNodes[key]
             switch cls {
             case .behind:
                 existing?.removeFromParentNode()
+                edgeNodes.removeValue(forKey: key)
             case .front, .cut:
                 let geometry = cls == .cut ? SharedAssets.sectionEdgeGeometry
                                            : SharedAssets.edgeGeometries[color]
                 if let existing {
                     if existing.geometry !== geometry { existing.geometry = geometry }
+                    if existing.parent !== node { node.addChildNode(existing) }
                 } else {
                     let edge = SCNNode(geometry: geometry)
                     edge.name = "edge"
                     edge.renderingOrder = 6
                     node.addChildNode(edge)
+                    edgeNodes[key] = edge
                 }
             }
         }
@@ -569,39 +1072,59 @@ struct CubeSceneView: UIViewRepresentable {
                 return
             }
 
-            // 逐被切方块求截面多边形，合并成一份几何（三角扇）
+            // 逐被切方块求截面多边形，合并成一份几何（三角扇）。
+            // 被切清单来自 syncObjectsAndCubes 的分类结果，不再重复分类。
             var fillVertices: [SCNVector3] = []
             var fillNormals: [SCNVector3] = []
             var fillIndices: [Int32] = []
             var outlineVertices: [SCNVector3] = []
             var outlineIndices: [Int32] = []
 
-            for object in store.objects {
-                let centers = store.worldCenters(object: object)
-                for center in centers {
-                    guard SectionMath.classify(center: center, rotation: object.rotation, plane: plane) == .cut
-                    else { continue }
-                    let polygon = SectionMath.intersectionPolygon(center: center,
-                                                                  rotation: object.rotation,
-                                                                  plane: plane)
-                    guard polygon.count >= 3 else { continue }
+            for cut in cutCubes {
+                let polygon = SectionMath.intersectionPolygon(center: cut.center,
+                                                              rotation: cut.rotation,
+                                                              plane: plane)
+                guard polygon.count >= 3 else { continue }
+                let base = Int32(fillVertices.count)
+                for point in polygon {
+                    fillVertices.append(point.scn)
+                    fillNormals.append(plane.normal.scn)
+                }
+                for i in 1..<(polygon.count - 1) {
+                    fillIndices.append(base)
+                    fillIndices.append(base + Int32(i))
+                    fillIndices.append(base + Int32(i + 1))
+                }
+                for i in 0..<polygon.count {
+                    let obase = Int32(outlineVertices.count)
+                    outlineVertices.append(polygon[i].scn)
+                    outlineVertices.append(polygon[(i + 1) % polygon.count].scn)
+                    outlineIndices.append(obase)
+                    outlineIndices.append(obase + 1)
+                }
+            }
+
+            // 曲面体截面填充（采样逼近真实交集，含管道环形内孔/圆环双区域）；
+            // 滑杆拖动中粗采样保流畅，松手后精细重算
+            for cut in cutCurved {
+                let result = CurvedSectionMath.sectionFill(spec: cut.spec, center: cut.center,
+                                                           rotation: cut.rotation,
+                                                           plane: plane,
+                                                           coarse: store.continuousDragActive)
+                for quad in result.quads where quad.count == 4 {
                     let base = Int32(fillVertices.count)
-                    for p in polygon {
-                        fillVertices.append(p.scn)
+                    for point in quad {
+                        fillVertices.append(point.scn)
                         fillNormals.append(plane.normal.scn)
                     }
-                    for i in 1..<(polygon.count - 1) {
-                        fillIndices.append(base)
-                        fillIndices.append(base + Int32(i))
-                        fillIndices.append(base + Int32(i + 1))
-                    }
-                    for i in 0..<polygon.count {
-                        let obase = Int32(outlineVertices.count)
-                        outlineVertices.append(polygon[i].scn)
-                        outlineVertices.append(polygon[(i + 1) % polygon.count].scn)
-                        outlineIndices.append(obase)
-                        outlineIndices.append(obase + 1)
-                    }
+                    fillIndices += [base, base + 1, base + 2, base, base + 2, base + 3]
+                }
+                for (a, b) in result.boundary {
+                    let obase = Int32(outlineVertices.count)
+                    outlineVertices.append(a.scn)
+                    outlineVertices.append(b.scn)
+                    outlineIndices.append(obase)
+                    outlineIndices.append(obase + 1)
                 }
             }
 
