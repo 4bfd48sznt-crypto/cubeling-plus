@@ -102,3 +102,5 @@ upload-artifact。在 GitHub 仓库 Actions 页下载 artifact 即得 IPA。
 - 本工程在 Linux 上编写，未经 Xcode 编译验证；首次 CI 构建如有报错，
   按日志修（常见为 XcodeGen 版本差异）。
 - 无第三方依赖；图标为程序绘制的 1024 单图，Xcode 自动缩放各尺寸。
+
+CI 打包：推送到 main 后 GitHub Actions 自动构建未签名 IPA（artifact: CubelingPlus-unsigned-ipa）。
