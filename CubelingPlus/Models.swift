@@ -323,6 +323,15 @@ final class StructureStore: ObservableObject {
     private(set) var assemblyOrder: [UUID] = []
     /// 用户手动保存的分散起点（可选；无则自动散开）
     @Published private(set) var capturedStartPoses: [UUID: ObjectPose] = [:]
+
+    // MARK: 自动拼合求解状态（v9，后台搜索、界面只显示简洁等待）
+    @Published private(set) var solverRunning = false
+    @Published var solverPreferCube = true
+    @Published var solverAllowMirror = false
+    /// 最近一次求解结果说明（尺寸/空缺/是否正方体），空为无
+    @Published private(set) var solverResultText = ""
+    private var solverToken: SolverCancelToken?
+    private var solverGeneration = 0
     var hasCapturedStart: Bool { !capturedStartPoses.isEmpty }
     /// 1 倍速下整段时长（秒）：v7 逐个顺序拼合，总时长随对象数分配
     /// （每件约 1.7 秒含落位停顿，上限约 9 秒防拖沓；单对象不变）
@@ -1286,6 +1295,216 @@ final class StructureStore: ObservableObject {
             : 1 - pow(-2 * local + 2, 3) / 2
         return ObjectPose(offset: start.offset.lerped(to: end.offset, t: eased),
                           euler: start.euler.lerped(to: end.euler, t: eased))
+    }
+
+    // MARK: 自动拼合求解（v9）
+    //
+    // 后台搜索无重叠拼成长方体/正方体的拼法，试错过程不展示，
+    // 界面只显示简洁等待状态；算出后播放一般拼合动画，
+    // 对象逐个飞入正确位置。结果可撤销。
+
+    func startAutoAssemblySolve() {
+        guard !solverRunning, !assemblyActive else { return }
+        let pieces = objects.filter { !$0.isCurved && !$0.blocks.isEmpty }
+        let curvedCount = objects.filter { $0.isCurved }.count
+        guard pieces.count >= 2 else {
+            toast = curvedCount > 0
+                ? "自动拼合只算方块多面体，曲面体不参与；至少需要 2 个方块对象"
+                : "至少需要 2 个方块多面体才能自动拼合"
+            return
+        }
+        let total = pieces.reduce(0) { $0 + $1.blocks.count }
+        guard total <= 96 else {
+            toast = "方块太多（\(total) 块），自动拼合暂支持 96 块以内，先拆分再试"
+            return
+        }
+        let input: [(id: UUID, cells: [Int3])] = pieces.map {
+            ($0.id, $0.blocks.map { Int3($0.x, $0.y, $0.z) })
+        }
+        let fingerprint: [UUID: Set<Int3>] = Dictionary(
+            uniqueKeysWithValues: input.map { ($0.id, Set($0.cells)) })
+        let options = AssemblySolverOptions(
+            preferCube: solverPreferCube,
+            allowMirror: solverAllowMirror,
+            timeLimit: total <= 64 ? 3.0 : 5.0)
+        let token = SolverCancelToken()
+        solverToken = token
+        solverGeneration += 1
+        let generation = solverGeneration
+        solverRunning = true
+        solverResultText = ""
+        toast = curvedCount > 0
+            ? "正在计算拼法…（曲面体不参与，保持不动）"
+            : "正在计算拼法…"
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result = AssemblySolver.solve(pieces: input,
+                                              options: options,
+                                              token: token)
+            DispatchQueue.main.async {
+                guard let self, generation == self.solverGeneration else { return }
+                self.solverRunning = false
+                self.solverToken = nil
+                guard !token.cancelled, let result else {
+                    self.toast = "已取消自动拼合"
+                    return
+                }
+                // 求解期间模型被改过则不应用，避免拼错
+                let unchanged = fingerprint.allSatisfy { id, cells in
+                    guard let object = self.object(id: id) else { return false }
+                    return Set(object.blocks.map { Int3($0.x, $0.y, $0.z) }) == cells
+                }
+                guard unchanged else {
+                    self.toast = "计算期间模型已修改，请重新点自动拼合"
+                    return
+                }
+                self.applySolverResult(result)
+            }
+        }
+    }
+
+    func cancelAutoAssemblySolve() {
+        solverToken?.cancel()
+        solverGeneration += 1
+        solverRunning = false
+        solverToken = nil
+        toast = "已取消自动拼合"
+    }
+
+    /// 应用求解结果：先记撤销，再把对象设到求解位姿，
+    /// 最后以当前位姿为起点播放逐个飞入的一般拼合动画。
+    private func applySolverResult(_ result: AssemblySolverResult) {
+        pushUndo()
+        var startPoses: [UUID: ObjectPose] = [:]
+        var endPoses: [UUID: ObjectPose] = [:]
+        var order: [UUID] = []
+        for placement in result.placements {
+            guard let idx = objects.firstIndex(where: { $0.id == placement.pieceID }),
+                  !objects[idx].blocks.isEmpty else { continue }
+            let oldCentroid = objects[idx].centroid
+            let originalCells = objects[idx].blocks.map { Int3($0.x, $0.y, $0.z) }
+            // 镜像朝向：先把方块坐标镜像（F=diag(-1,1,1)），
+            // 姿态旋转 R = M·F 为正常旋转，可用欧拉角表示；可撤销
+            if placement.mirrored {
+                objects[idx].blocks = objects[idx].blocks.map {
+                    CubeBlock(id: $0.id, x: -$0.x, y: $0.y, z: $0.z,
+                              colorIndex: $0.colorIndex)
+                }
+            }
+            let rotation = Self.rotationMatrix(from: placement.matrix,
+                                               mirrored: placement.mirrored)
+            let euler = Self.eulerDegrees(for: rotation,
+                                          near: objects[idx].euler)
+            // 用第一块对齐求 offset：落位格点 = M·b - min(M·全部格点) + anchor
+            let first = objects[idx].blocks[0]
+            let m = placement.matrix
+            func transform(_ p: Int3) -> Int3 {
+                Int3(m[0] * p.x + m[1] * p.y + m[2] * p.z,
+                     m[3] * p.x + m[4] * p.y + m[5] * p.z,
+                     m[6] * p.x + m[7] * p.y + m[8] * p.z)
+            }
+            let transformedAll = originalCells.map(transform)
+            let tMin = Int3(transformedAll.map { $0.x }.min() ?? 0,
+                            transformedAll.map { $0.y }.min() ?? 0,
+                            transformedAll.map { $0.z }.min() ?? 0)
+            let firstCell = transform(originalCells[0]) - tMin + placement.anchor
+            let desired = Vec3(Double(firstCell.x) - Double(result.dims.x) / 2 + 0.5,
+                               Double(firstCell.y) + 0.5,
+                               Double(firstCell.z) - Double(result.dims.z) / 2 + 0.5)
+            let centroid = objects[idx].centroid
+            let offset = desired - worldFromLocal(centroid)
+                - rotation.apply(first.localCenter - centroid)
+            // 起点位姿按新质心修正，动画起点视觉位置不跳
+            startPoses[placement.pieceID] = ObjectPose(
+                offset: objects[idx].offset
+                    + worldFromLocal(oldCentroid) - worldFromLocal(centroid),
+                euler: objects[idx].euler)
+            endPoses[placement.pieceID] = ObjectPose(offset: offset, euler: euler)
+            order.append(placement.pieceID)
+            objects[idx].offset = offset
+            objects[idx].euler = euler
+        }
+        assemblyStartPoses = startPoses
+        assemblyEndPoses = endPoses
+        assemblyOrder = order
+        assemblyProgress = 0
+        assemblyActive = true
+        assemblyPlaying = true
+        assemblySession += 1
+        mode = .view
+
+        let sizeText = "\(result.dims.x)×\(result.dims.y)×\(result.dims.z)"
+        var text: String
+        if result.perfect {
+            text = result.isCube
+                ? "拼成正方体 \(sizeText)，无空缺、无重叠"
+                : "拼成长方体 \(sizeText)，无空缺、无重叠"
+        } else {
+            text = "拼成 \(sizeText)，空缺 \(result.gaps) 格、无重叠"
+            if result.usedFallback {
+                text += result.timedOut
+                    ? "（限时内没找到更紧凑拼法，先并排拼好）"
+                    : "（没找到更紧凑的完整拼法）"
+            } else if result.timedOut {
+                text += "（限时内找到的当前最优）"
+            }
+        }
+        solverResultText = text
+        toast = text + "，逐个拼合中，可撤销"
+        bumpAndSave()
+    }
+
+    /// 朝向矩阵 M（行优先）→ 姿态旋转矩阵（镜像时 R = M·F）
+    private static func rotationMatrix(from matrix: [Int],
+                                       mirrored: Bool) -> Mat3 {
+        // 列 j = M 的第 j 列（基向量 e_j 的像）。
+        // 镜像时 R = M·F（F=diag(-1,1,1)）：第一列整体取反，其余不变，
+        // 这样 R·(F·b 差) = M·(b 差)，落位格点精确对应。
+        func column(_ j: Int) -> Vec3 {
+            let v = Vec3(Double(matrix[j]), Double(matrix[3 + j]),
+                         Double(matrix[6 + j]))
+            return (mirrored && j == 0) ? Vec3(-v.x, -v.y, -v.z) : v
+        }
+        return Mat3(c0: column(0), c1: column(1), c2: column(2))
+    }
+
+    /// 旋转矩阵 → 欧拉角（度，90° 整数倍），取离当前姿态最近的表示，
+    /// 动画转角最小。约定与 Mat3(eulerDegrees:) 一致（q=qY·qX·qZ）。
+    private static func eulerDegrees(for rotation: Mat3,
+                                     near current: Vec3) -> Vec3 {
+        var best = Vec3.zero
+        var bestCost = Double.greatestFiniteMagnitude
+        for x in [0.0, 90, 180, 270] {
+            for y in [0.0, 90, 180, 270] {
+                for z in [0.0, 90, 180, 270] {
+                    let candidate = Vec3(x, y, z)
+                    let m = Mat3(eulerDegrees: candidate)
+                    let targets = [rotation.c0, rotation.c1, rotation.c2]
+                    let sources = [m.c0, m.c1, m.c2]
+                    var matches = true
+                    for i in 0..<3 {
+                        if abs(sources[i].x - targets[i].x) > 0.01
+                            || abs(sources[i].y - targets[i].y) > 0.01
+                            || abs(sources[i].z - targets[i].z) > 0.01 {
+                            matches = false
+                            break
+                        }
+                    }
+                    guard matches else { continue }
+                    func diff(_ a: Double, _ b: Double) -> Double {
+                        var d = abs(a - b).truncatingRemainder(dividingBy: 360)
+                        if d > 180 { d = 360 - d }
+                        return d
+                    }
+                    let cost = diff(x, current.x) + diff(y, current.y)
+                        + diff(z, current.z)
+                    if cost < bestCost {
+                        bestCost = cost
+                        best = candidate
+                    }
+                }
+            }
+        }
+        return best
     }
 
     // MARK: 题卡（保存/打开/删除/重命名，含截面与相机视角）
