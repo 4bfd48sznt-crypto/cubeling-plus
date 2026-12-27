@@ -1,4 +1,4 @@
-# 立方截面 CubelingPlus v9
+# 立方截面 CubelingPlus v9.3
 
 类似 Cubeling 的立方体搭建教育 app，SwiftUI + SceneKit 原生实现，无第三方依赖。
 iOS 16+，iPhone / iPad 通用（iPad 优先适配）。Bundle ID：`com.haoxiang.cubelingplus`
