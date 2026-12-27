@@ -68,7 +68,8 @@ extension View {
     }
 }
 
-/// Apple Pencil Pro 捏合切模式（iPadOS 18+，低版本无此手势静默跳过）
+/// Apple Pencil Pro 捏合唤出/收起原生式浮动工具条
+/// （iPadOS 18+，低版本无此手势静默跳过；手指用户可用画布右下按钮）
 struct PencilSqueezeCycle: ViewModifier {
     var action: () -> Void
     @ViewBuilder
@@ -105,6 +106,9 @@ struct ContentView: View {
     @State private var pickerSource: PickerSource?
     @State private var pickedImage: UIImage?
     @State private var showPhotoSheet = false
+    @State private var showPencilPalette = false
+    /// Pencil 最近悬停点（画布坐标），捏合时浮动工具条跟随此位置弹出
+    @State private var lastPencilHover: CGPoint?
     @Environment(\.horizontalSizeClass) private var sizeClass
     @Namespace private var pillNamespace
 
@@ -154,7 +158,7 @@ struct ContentView: View {
                 .zIndex(10)
             }
         }
-        .modifier(PencilSqueezeCycle { cycleModeByPencilSqueeze() })
+        .modifier(PencilSqueezeCycle { togglePencilPalette() })
         .animation(.spring(response: 0.4, dampingFraction: 0.86), value: showPanel)
         .animation(.spring(response: 0.38, dampingFraction: 0.85), value: store.toast)
         .onChange(of: store.toast) { newValue in
@@ -247,24 +251,69 @@ struct ContentView: View {
         }
     }
 
-    /// Pencil Pro 捏合：依次切换 查看->添加->删除->上色->选截面点
-    private func cycleModeByPencilSqueeze() {
+    /// Pencil Pro 捏合：唤出/收起原生式浮动工具条（再次捏合收起）
+    private func togglePencilPalette() {
         guard tab == .scene3D, !store.assemblyActive else { return }
-        let modes = EditMode.allCases
-        let next = modes[((modes.firstIndex(of: store.mode) ?? 0) + 1) % modes.count]
+        withAnimation(.spring(response: 0.38, dampingFraction: 0.72)) {
+            showPencilPalette.toggle()
+        }
+        if showPencilPalette { Haptics.alignment() }
+    }
+
+    /// 切换编辑模式（浮动工具条与面板共用同一逻辑）
+    private func selectMode(_ mode: EditMode) {
         withAnimation(.spring(response: 0.35, dampingFraction: 0.82)) {
-            if next == .sectionPick {
+            if mode == .sectionPick {
                 if store.sectionKind.neededPoints == 0 {
                     store.beginSectionPicking(kind: .threePoint)
                 } else {
                     store.mode = .sectionPick
                 }
             } else {
-                store.mode = next
+                store.mode = mode
             }
         }
-        store.toast = "已切换到「\(next.rawValue)」模式"
-        Haptics.alignment()
+    }
+
+    /// 浮动工具条的工具清单（数据驱动，拓展只在此加一项，
+    /// 排布/分组分隔/两行自适应见 PencilPalette.swift）
+    private var paletteItems: [PaletteItem] {
+        var items: [PaletteItem] = EditMode.allCases.map { mode in
+            PaletteItem(id: "mode-\(mode.rawValue)", title: mode.rawValue,
+                        icon: mode.icon, group: .mode,
+                        isSelected: store.mode == mode) {
+                selectMode(mode)
+            }
+        }
+        items += [
+            PaletteItem(id: "undo", title: "撤销", icon: "arrow.uturn.backward",
+                        group: .action, isEnabled: store.canUndo) {
+                store.undo()
+            },
+            PaletteItem(id: "redo", title: "重做", icon: "arrow.uturn.forward",
+                        group: .action, isEnabled: store.canRedo) {
+                store.redo()
+            },
+            PaletteItem(id: "face-section", title: "正对截面",
+                        icon: "rectangle.on.rectangle.angled", group: .action,
+                        isEnabled: store.currentPlane != nil) {
+                sectionCameraRequest += 1
+            },
+            PaletteItem(id: "clear-section", title: "清截面",
+                        icon: "xmark.circle", group: .action,
+                        isEnabled: store.sectionKind != .off) {
+                withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+                    store.clearSection()
+                }
+            },
+            PaletteItem(id: "save-card", title: "存题卡",
+                        icon: "plus.rectangle.on.rectangle.fill", group: .action) {
+                cardNameText = "题卡\(store.cards.count + 1)"
+                cardNoteText = ""
+                showSaveCardSheet = true
+            }
+        ]
+        return items
     }
 
     /// 题卡保存/改名表单（有明确取消/保存，防误触）
@@ -358,6 +407,53 @@ struct ContentView: View {
                     .padding(.top, 14)
                     .transition(.opacity.combined(with: .move(edge: .top)))
                     .allowsHitTesting(false)
+                }
+
+                // 手指用户手动唤出浮动工具条（右下角，不挡模型主体；
+                // 左撇子左手握笔时右下为非持笔侧）
+                if tab == .scene3D, !showPencilPalette {
+                    VStack {
+                        Spacer()
+                        HStack {
+                            Spacer()
+                            Button { togglePencilPalette() } label: {
+                                Image(systemName: "pencil.and.scribble")
+                                    .font(.body.weight(.semibold))
+                                    .frame(width: 48, height: 48)
+                                    .liquidGlass(in: Circle(), interactive: true)
+                            }
+                            .buttonStyle(PressableStyle())
+                            .accessibilityLabel("打开工具条")
+                        }
+                    }
+                    .padding(14)
+                    .transition(.scale.combined(with: .opacity))
+                }
+
+                // 原生式浮动工具条：跟随 Pencil 悬停/捏合位置，
+                // 无位置时画布上方居中
+                if tab == .scene3D, showPencilPalette {
+                    GeometryReader { geo in
+                        PencilPaletteView(
+                            items: paletteItems,
+                            anchor: lastPencilHover
+                                ?? CGPoint(x: geo.size.width / 2, y: 120),
+                            bounds: geo.size
+                        ) {
+                            withAnimation(.spring(response: 0.3,
+                                                  dampingFraction: 0.84)) {
+                                showPencilPalette = false
+                            }
+                        }
+                    }
+                    .transition(.opacity)
+                    .zIndex(5)
+                }
+            }
+            .onContinuousHover { phase in
+                // 记录 Pencil/指针悬停点，捏合时浮条跟随笔尖弹出
+                if case .active(let location) = phase {
+                    lastPencilHover = location
                 }
             }
             .background(Color(uiColor: .secondarySystemGroupedBackground),
