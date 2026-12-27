@@ -3,23 +3,24 @@ import Foundation
 // MARK: - 自动拼合求解（v9）
 //
 // 用户给几个方块多面体，点「自动拼合求解」后在后台搜索：
-// 把全部对象无重叠、无越界地放进一个长方体（优先正方体、
-// 其次包围盒体积最小/空缺最少）。试错过程不展示，界面只显示
+// 把全部对象无重叠、无越界地放进一个长方体，包围盒以表面积
+// 最少为先、体积最小为次（不以正方体为先，正方体只在表面积/
+// 体积排序自然靠前时才会被选中）。试错过程不展示，界面只显示
 // 简洁等待状态；算出拼法后由 Store 播放一般拼合动画
 // （逐个飞入正确位置）。
 //
 // 算法：
 // - 每件生成 24 种正交朝向（带符号置换矩阵，行列式 +1），
 //   对称件按归一化格点集去重；允许镜像时再加行列式 -1 的 24 种。
-// - 候选包围盒按「正方体优先（可选）→ 体积升序 → 空缺 →
-//   长宽高差」枚举，逐个用回溯精确覆盖尝试：
-//   每次取第一个空格分支——或被某件剩余多面体覆盖
-//   （同形件对称剪枝），或（有空缺额度时）留作空缺。
-// - 剪枝：空腔连通域小于最小剩余件的格子必然是空缺，
-//   超出空缺额度即剪；首空格分支本身即强剪枝。
-// - 时间/节点上限 + 可取消；超时返回当前最优（先构造的
-//   并排堆叠兜底拼法，或已找到的更优盒），并如实标注，
-//   绝不假装完美。无完美解时给空缺最少的已找到拼法并报空缺数。
+// - 兜底先行：货架/贪心/并排三者取表面积最少者作上界，候选包围盒
+//   只枚举能胜过它的 a≤b≤c 盒子（轴排列不影响表面积/体积/可行性），
+//   按表面积升序 → 体积升序排序，棋盘格黑白染色剪枝。
+// - 两遍式单盒预算：先小预算扫、超时盒大预算重试、仍超时记未决
+//   （pending），找到更优解时未决盒按新上界过滤并再给一轮；
+//   未决非空绝不声称已证明最优（timedOut 标注）。
+// - 回溯：首空格分支——或被某件剩余多面体覆盖（同形件对称剪枝），
+//   或（有空缺额度时）留作空缺；空腔连通域剪枝（预算紧时才启用）。
+// - 例题训练集 solver-training/ 200 例回归（改求解器必跑）。
 
 /// 整数格点
 struct Int3: Hashable, Equatable {
@@ -45,7 +46,6 @@ final class SolverCancelToken {
 }
 
 struct AssemblySolverOptions {
-    var preferCube: Bool = true
     var allowMirror: Bool = false
     var timeLimit: Double = 3.0
     var nodeLimit: Int = 1_500_000
@@ -93,6 +93,8 @@ enum AssemblySolver {
         var orientations: [Orientation]
         var signature: String      // 同形判定（朝向集指纹）
         var sortedExtents: [Int]   // 本体包围盒三边升序（装箱必要条件）
+        var parityDiff: Int        // 棋盘格黑白差（朝向/平移只能取 ± 此值）
+        var connected: Bool        // 格点是否面连通（空腔剪枝前提）
     }
 
     private final class Context {
@@ -102,6 +104,8 @@ enum AssemblySolver {
         var nodes = 0
         var aborted = false
         var timedOut = false
+        var boxDeadline: Date? = nil   // 单盒预算（两遍式：先小预算扫、再重试）
+        var boxAborted = false
         init(options: AssemblySolverOptions, token: SolverCancelToken) {
             deadline = Date().addingTimeInterval(options.timeLimit)
             nodeLimit = options.nodeLimit
@@ -112,11 +116,15 @@ enum AssemblySolver {
             nodes += 1
             if nodes & 511 == 0 {
                 if token.cancelled { aborted = true; return false }
-                if nodes > nodeLimit || Date() > deadline {
+                let now = Date()
+                if nodes > nodeLimit || now > deadline {
                     aborted = true; timedOut = true; return false
                 }
+                if let boxDeadline, now > boxDeadline {
+                    boxAborted = true; return false
+                }
             }
-            return !aborted
+            return !aborted && !boxAborted
         }
     }
 
@@ -133,65 +141,95 @@ enum AssemblySolver {
         let total = pieces.reduce(0) { $0 + $1.size }
         let ctx = Context(options: options, token: token)
 
-        // 兜底拼法：并排堆叠（保证总有结果，超时/无更优时返回并明说）
-        let fallback = stackingFallback(pieces: pieces, total: total)
+        // 兜底拼法：货架/贪心/并排三者取表面积最少（其次体积最小）者，
+        // 保证总有结果，并作为候选盒的表面积上界——只枚举能胜过它的盒子。
+        // （旧版只并排堆叠 + 体积上限会把表面积更小的带空隙盒排除在外，
+        //   例：5 根 5 格长条应选 5×2×3 带 5 空缺 S=62，而非 5×1×5 S=70。）
+        var best = bestFallback(pieces: pieces, total: total)
+        var bestIsSearch = false
+        let (candidates, truncated) = candidateBoxes(
+            pieces: pieces, total: total,
+            bestSurface: surfaceArea(best.dims), bestVolume: volume(best.dims))
 
-        var best: AssemblySolverResult? = nil
+        // 两遍式：先以小预算扫候选盒尽快拿到可行解（难证伪的紧盒不拖死
+        // 全局），超时跳过的更优盒子用剩余时间以大预算重试，争取证明最优。
+        var queue = candidates
+        var retry: [Int3] = []
+        var retried = Set<String>()
+        var pending: [Int3] = []   // 重试仍超时的更优盒子，未决不得遗忘
         var boxesTried = 0
-        for dims in candidateBoxes(pieces: pieces, total: total,
-                                   fallbackVolume: volume(fallback.dims),
-                                   preferCube: options.preferCube) {
-            if ctx.aborted { break }
-            // 已有结果且候选盒不更优时可停（候选已按优劣排序，
-            // 但正方体优先时后面的小体积盒仍可能空缺更少，
-            // 故仅在非正方体优先且体积已超过最优时停）
-            if let b = best, !options.preferCube, volume(dims) > volume(b.dims) {
-                break
-            }
+        func key(_ d: Int3) -> String { "\(d.x),\(d.y),\(d.z)" }
+        while !queue.isEmpty {
+            if ctx.aborted || token.cancelled { break }
+            let dims = queue.removeFirst()
+            if surfaceArea(dims) > surfaceArea(best.dims)
+                || (surfaceArea(dims) == surfaceArea(best.dims)
+                    && volume(dims) >= volume(best.dims)) { continue }
+            let isRetry = retried.contains(key(dims))
+            ctx.boxAborted = false
+            ctx.boxDeadline = min(ctx.deadline,
+                                  Date().addingTimeInterval(isRetry ? 0.85 : 0.35))
             boxesTried += 1
-            if let placements = searchBox(pieces: pieces, dims: dims,
-                                          total: total, ctx: ctx) {
+            let placements = searchBox(pieces: pieces, dims: dims,
+                                       total: total, ctx: ctx)
+            ctx.boxDeadline = nil
+            if token.cancelled || ctx.aborted { break }
+            if let placements {
                 let gaps = volume(dims) - total
-                let result = AssemblySolverResult(
+                best = AssemblySolverResult(
                     dims: dims, placements: placements, gaps: gaps,
                     perfect: gaps == 0,
                     isCube: dims.x == dims.y && dims.y == dims.z,
                     timedOut: false, cancelled: false, usedFallback: false,
                     nodes: ctx.nodes, boxesTried: boxesTried)
-                if options.preferCube {
-                    // 候选顺序即偏好顺序：正方体在前、其后体积升序，
-                    // 第一个找到的就是偏好最优，直接收工
-                    best = result
-                    break
+                bestIsSearch = true
+                func better(_ d: Int3) -> Bool {
+                    surfaceArea(d) < surfaceArea(best.dims)
+                        || (surfaceArea(d) == surfaceArea(best.dims)
+                            && volume(d) < volume(best.dims))
                 }
-                if best == nil || gaps < (best?.gaps ?? Int.max) {
-                    best = result
+                pending = pending.filter(better)
+                queue = retry.filter(better)
+                retry = []
+                if queue.isEmpty && !pending.isEmpty && Date() < ctx.deadline {
+                    queue = pending
+                    pending = []
                 }
-                if gaps == 0 { break }
+                continue
+            }
+            if ctx.boxAborted {
+                if !isRetry {
+                    retried.insert(key(dims))
+                    retry.append(dims)
+                } else {
+                    pending.append(dims)
+                }
+            }
+            if queue.isEmpty && !retry.isEmpty && Date() < ctx.deadline {
+                queue = retry
+                retry = []
+            } else if queue.isEmpty && retry.isEmpty && !pending.isEmpty
+                        && Date() < ctx.deadline {
+                queue = pending
+                pending = []
             }
         }
 
-        if token.cancelled {
-            var r = best ?? fallback
-            r.cancelled = true
-            r.nodes = ctx.nodes
-            r.boxesTried = boxesTried
-            return r
-        }
-        if var b = best {
-            b.timedOut = ctx.timedOut && !b.perfect
-            b.nodes = ctx.nodes
-            b.boxesTried = boxesTried
-            return b
-        }
-        var f = fallback
-        f.timedOut = ctx.timedOut
-        f.nodes = ctx.nodes
-        f.boxesTried = boxesTried
-        return f
+        let provenOptimal = pending.isEmpty && queue.isEmpty && retry.isEmpty
+            && (bestIsSearch || !truncated) && !ctx.timedOut
+        best.timedOut = !provenOptimal && !token.cancelled
+        best.cancelled = token.cancelled
+        best.nodes = ctx.nodes
+        best.boxesTried = boxesTried
+        return best
     }
 
     private static func volume(_ d: Int3) -> Int { d.x * d.y * d.z }
+
+    /// 包围盒表面积 2(lw + lh + wh)，l/w/h 即 dims 的 x/y/z
+    private static func surfaceArea(_ d: Int3) -> Int {
+        2 * (d.x * d.y + d.x * d.z + d.y * d.z)
+    }
 
     // MARK: 朝向生成
 
@@ -247,64 +285,97 @@ enum AssemblySolver {
         let signature = orientations.map {
             $0.cells.map { "\($0.x),\($0.y),\($0.z)" }.joined(separator: ";")
         }.sorted().joined(separator: "|")
+        let parityDiff = cells.reduce(0) {
+            $0 + ((($1.x + $1.y + $1.z) & 1) == 0 ? 1 : -1)
+        }
+        let cellSet = Set(cells)
+        var seenCells: Set<Int3> = []
+        if let first = cells.first {
+            var stack = [first]
+            seenCells.insert(first)
+            while let c = stack.popLast() {
+                for d in [Int3(1, 0, 0), Int3(-1, 0, 0), Int3(0, 1, 0),
+                          Int3(0, -1, 0), Int3(0, 0, 1), Int3(0, 0, -1)] {
+                    let n = c + d
+                    if cellSet.contains(n) && !seenCells.contains(n) {
+                        seenCells.insert(n)
+                        stack.append(n)
+                    }
+                }
+            }
+        }
         return Piece(id: id, size: cells.count, orientations: orientations,
-                     signature: signature, sortedExtents: sortedExtents)
+                     signature: signature, sortedExtents: sortedExtents,
+                     parityDiff: parityDiff,
+                     connected: seenCells.count == cells.count)
     }
 
     // MARK: 候选包围盒
 
+    /// 枚举 a≤b≤c 的包围盒（轴向分配：长=c、高=a、深=b，扁平落板；
+    /// 轴排列不影响表面积/体积/可行性，只枚举一种，旧版六种排列重复
+    /// 搜索难证伪盒子是超时主因）。只枚举能胜过现有方案（表面积更小，
+    /// 或表面积相等且体积更小）的盒子；棋盘格黑白染色剪枝排除凑不出
+    /// 黑白差的盒子。返回 (候选, 是否截断)。
     private static func candidateBoxes(pieces: [Piece], total: Int,
-                                       fallbackVolume: Int,
-                                       preferCube: Bool) -> [Int3] {
-        // 每边上限：典型问题 ≤16 足够；稀疏大件按其最小可能最大边放宽
-        let requiredMax = pieces.map { piece in
-            piece.orientations.map { max($0.extents.x, $0.extents.y, $0.extents.z) }.min() ?? 1
-        }.max() ?? 1
-        let dimMax = max(16, requiredMax)
-        let volumeCap = min(fallbackVolume, total + 64)
-        var boxes: [Int3] = []
-        var seen = Set<Int3>()
-        func fitsAll(_ d: Int3) -> Bool {
-            let sorted = [d.x, d.y, d.z].sorted()
-            return pieces.allSatisfy { piece in
-                zip(piece.sortedExtents, sorted).allSatisfy { $0.0 <= $0.1 }
+                                       bestSurface: Int,
+                                       bestVolume: Int) -> ([Int3], Bool) {
+        var achievable: Set<Int> = [0]
+        for piece in pieces {
+            var next: Set<Int> = []
+            for s in achievable {
+                next.insert(s + piece.parityDiff)
+                next.insert(s - piece.parityDiff)
             }
+            achievable = next
         }
-        func add(_ d: Int3) {
-            guard d.x >= 1, d.y >= 1, d.z >= 1, !seen.contains(d),
-                  fitsAll(d) else { return }
-            seen.insert(d)
-            boxes.append(d)
+        func parityOk(holes: Int, a: Int, b: Int, c: Int) -> Bool {
+            let diff = (a % 2 == 1 && b % 2 == 1 && c % 2 == 1) ? 1 : 0
+            var hd = -holes
+            while hd <= holes {
+                if achievable.contains(diff - hd) { return true }
+                hd += 2
+            }
+            return false
         }
-        if preferCube {
-            var side = 1
-            while side * side * side < total { side += 1 }
-            // 正方体优先：从最小可能边长起试 3 个尺寸
-            for s in side...(side + 2) { add(Int3(s, s, s)) }
-        }
-        var rest: [Int3] = []
-        for w in 1...dimMax {
-            for h in 1...dimMax {
-                if w * h > volumeCap { continue }
-                for d in 1...dimMax {
-                    let vol = w * h * d
-                    if vol < total || vol > volumeCap { continue }
-                    let dims = Int3(w, h, d)
-                    if seen.contains(dims) || !fitsAll(dims) { continue }
-                    rest.append(dims)
+        func fitsAll(_ sorted: [Int]) -> Bool {
+            pieces.allSatisfy { piece in
+                piece.orientations.contains { o in
+                    let d = [o.extents.x, o.extents.y, o.extents.z].sorted()
+                    return d[0] <= sorted[0] && d[1] <= sorted[1] && d[2] <= sorted[2]
                 }
             }
         }
-        rest.sort {
+        var boxes: [Int3] = []
+        var a = 1
+        while 6 * a * a <= bestSurface {
+            var b = a
+            while 2 * (b * b + 2 * a * b) <= bestSurface {
+                var c = max(b, (total + a * b - 1) / (a * b))
+                while true {
+                    let dims = Int3(c, a, b)
+                    let surf = surfaceArea(dims), vol = volume(dims)
+                    if surf > bestSurface { break }
+                    if surf == bestSurface && vol >= bestVolume { break }
+                    if vol >= total && parityOk(holes: vol - total, a: a, b: b, c: c)
+                        && fitsAll([a, b, c]) {
+                        boxes.append(dims)
+                    }
+                    c += 1
+                }
+                b += 1
+            }
+            a += 1
+        }
+        boxes.sort {
+            let sa = surfaceArea($0), sb = surfaceArea($1)
+            if sa != sb { return sa < sb }
             let va = volume($0), vb = volume($1)
             if va != vb { return va < vb }
-            let spreadA = max($0.x, $0.y, $0.z) - min($0.x, $0.y, $0.z)
-            let spreadB = max($1.x, $1.y, $1.z) - min($1.x, $1.y, $1.z)
-            if spreadA != spreadB { return spreadA < spreadB }
-            return $0.y < $1.y   // 同体积偏扁平，好摆在底板上
+            return max($0.x, $0.y, $0.z) - min($0.x, $0.y, $0.z)
+                < max($1.x, $1.y, $1.z) - min($1.x, $1.y, $1.z)
         }
-        boxes.append(contentsOf: rest)
-        return boxes
+        return (Array(boxes.prefix(90)), boxes.count > 90)
     }
 
     // MARK: 单盒回溯搜索
@@ -334,7 +405,13 @@ enum AssemblySolver {
 
         // 空腔剪枝：连通空域小于最小剩余件 → 其中格子必然空缺
         func cavityPruned(remainingCount: Int) -> Bool {
-            guard remainingCount > 0 else { return false }
+            // 空缺预算宽裕或盒子大时此剪枝几乎不触发，省去洪泛开销；
+            // 有不连通件时不成立（其格子可跨连通域）
+            guard remainingCount > 0, vol <= 220,
+                  gapsAllowed - gapsUsed < minPieceSize * 2 else { return false }
+            for i in pieces.indices where !used[i] && !pieces[i].connected {
+                return false
+            }
             var visited = [Bool](repeating: false, count: vol)
             var forcedGaps = 0
             for start in 0..<vol where occ[start] == 0 && !visited[start] {
@@ -362,12 +439,12 @@ enum AssemblySolver {
             return gapsUsed + forcedGaps > gapsAllowed
         }
 
-        func recurse(remainingCount: Int) -> Bool {
+        func recurse(remainingCount: Int, scanFrom: Int = 0) -> Bool {
             if remainingCount == 0 { return true }
             guard ctx.tick() else { return false }
             // 第一个空格
             var first = -1
-            for i in 0..<vol where occ[i] == 0 { first = i; break }
+            for i in scanFrom..<vol where occ[i] == 0 { first = i; break }
             if first < 0 { return remainingCount == 0 }
             if cavityPruned(remainingCount: remainingCount) { return false }
             let target = coords(first)
@@ -405,7 +482,7 @@ enum AssemblySolver {
                             pieceID: piece.id, matrix: orientation.matrix,
                             mirrored: orientation.mirrored, anchor: anchor,
                             cells: orientation.cells.map { anchor + $0 }))
-                        if recurse(remainingCount: remainingCount - 1) {
+                        if recurse(remainingCount: remainingCount - 1, scanFrom: first + 1) {
                             return true
                         }
                         placements.removeLast()
@@ -414,7 +491,7 @@ enum AssemblySolver {
                             let p = anchor + c
                             occ[index(p.x, p.y, p.z)] = 0
                         }
-                        if ctx.aborted { return false }
+                        if ctx.aborted || ctx.boxAborted { return false }
                     }
                 }
             }
@@ -422,7 +499,7 @@ enum AssemblySolver {
             if gapsUsed < gapsAllowed {
                 occ[first] = 2
                 gapsUsed += 1
-                if recurse(remainingCount: remainingCount) { return true }
+                if recurse(remainingCount: remainingCount, scanFrom: first + 1) { return true }
                 gapsUsed -= 1
                 occ[first] = 0
             }
@@ -432,7 +509,116 @@ enum AssemblySolver {
         return recurse(remainingCount: pieces.count) ? placements : nil
     }
 
-    // MARK: 兜底堆叠
+    // MARK: 兜底拼法（货架 / 贪心 / 并排，取表面积最少者）
+
+    private static func result(dims: Int3, placements: [SolverPlacement],
+                               total: Int) -> AssemblySolverResult {
+        AssemblySolverResult(
+            dims: dims, placements: placements, gaps: volume(dims) - total,
+            perfect: volume(dims) == total,
+            isCube: dims.x == dims.y && dims.y == dims.z,
+            timedOut: false, cancelled: false, usedFallback: true,
+            nodes: 0, boxesTried: 0)
+    }
+
+    private static func bestFallback(pieces: [Piece],
+                                     total: Int) -> AssemblySolverResult {
+        let options = [shelfFallback(pieces: pieces, total: total),
+                       greedyFallback(pieces: pieces, total: total),
+                       stackingFallback(pieces: pieces, total: total)]
+        return options.min {
+            (surfaceArea($0.dims), volume($0.dims))
+                < (surfaceArea($1.dims), volume($1.dims))
+        } ?? options[0]
+    }
+
+    /// 货架式：包围盒分层分行摆放，绝不重叠
+    private static func shelfFallback(pieces: [Piece],
+                                      total: Int) -> AssemblySolverResult {
+        var items: [(piece: Piece, orientation: Orientation)] = []
+        for piece in pieces {
+            let orientation = piece.orientations.min {
+                (volume($0.extents), max($0.extents.x, $0.extents.y, $0.extents.z))
+                    < (volume($1.extents), max($1.extents.x, $1.extents.y, $1.extents.z))
+            } ?? piece.orientations[0]
+            items.append((piece, orientation))
+        }
+        items.sort { $0.piece.size > $1.piece.size }
+        let maxW = items.map { $0.orientation.extents.x }.max() ?? 1
+        let targetW = max(maxW, Int(ceil(pow(Double(total), 1.0 / 3.0))) * 2)
+        var x = 0, y = 0, z = 0, rowDepth = 0, layerH = 0
+        var ext = Int3(0, 0, 0)
+        var placements: [SolverPlacement] = []
+        for item in items {
+            let e = item.orientation.extents
+            if x > 0 && x + e.x > targetW { x = 0; z += rowDepth; rowDepth = 0 }
+            if z > 0 && z + e.z > targetW { z = 0; y += layerH; layerH = 0 }
+            let anchor = Int3(x, y, z)
+            placements.append(SolverPlacement(
+                pieceID: item.piece.id, matrix: item.orientation.matrix,
+                mirrored: item.orientation.mirrored, anchor: anchor,
+                cells: item.orientation.cells.map { anchor + $0 }))
+            ext = Int3(max(ext.x, x + e.x), max(ext.y, y + e.y),
+                       max(ext.z, z + e.z))
+            x += e.x; rowDepth = max(rowDepth, e.z); layerH = max(layerH, e.y)
+        }
+        return result(dims: Int3(max(ext.x, 1), max(ext.y, 1), max(ext.z, 1)),
+                      placements: placements, total: total)
+    }
+
+    /// 贪心首适应：大件先行，每件选使包围盒表面积最小、其次体积最小的落点
+    private static func greedyFallback(pieces: [Piece],
+                                       total: Int) -> AssemblySolverResult {
+        let order = pieces.indices.sorted {
+            pieces[$0].size != pieces[$1].size
+                ? pieces[$0].size > pieces[$1].size
+                : pieces[$0].orientations.count < pieces[$1].orientations.count
+        }
+        var occ = Set<Int>()
+        func key(_ x: Int, _ y: Int, _ z: Int) -> Int { (y * 128 + z) * 128 + x }
+        var ext = Int3(0, 0, 0)
+        var placements: [SolverPlacement] = []
+        for pi in order {
+            let piece = pieces[pi]
+            var bestChoice: (orientation: Orientation, anchor: Int3,
+                             ext: Int3, score: [Int])? = nil
+            for orientation in piece.orientations {
+                for py in 0...ext.y {
+                    for pz in 0...ext.z {
+                        for px in 0...ext.x {
+                            var ok = true
+                            for c in orientation.cells
+                            where occ.contains(key(px + c.x, py + c.y, pz + c.z)) {
+                                ok = false; break
+                            }
+                            guard ok else { continue }
+                            let ne = Int3(max(ext.x, px + orientation.extents.x),
+                                          max(ext.y, py + orientation.extents.y),
+                                          max(ext.z, pz + orientation.extents.z))
+                            let score = [surfaceArea(ne), volume(ne), py,
+                                         ne.x + ne.y + ne.z, pz, px]
+                            if bestChoice == nil
+                                || score.lexicographicallyPrecedes(bestChoice!.score) {
+                                bestChoice = (orientation, Int3(px, py, pz), ne, score)
+                            }
+                        }
+                    }
+                }
+            }
+            guard let choice = bestChoice else { continue }
+            for c in choice.orientation.cells {
+                occ.insert(key(choice.anchor.x + c.x, choice.anchor.y + c.y,
+                               choice.anchor.z + c.z))
+            }
+            ext = choice.ext
+            placements.append(SolverPlacement(
+                pieceID: piece.id, matrix: choice.orientation.matrix,
+                mirrored: choice.orientation.mirrored, anchor: choice.anchor,
+                cells: choice.orientation.cells.map { choice.anchor + $0 }))
+        }
+        return result(dims: Int3(max(ext.x, 1), max(ext.y, 1), max(ext.z, 1)),
+                      placements: placements, total: total)
+    }
 
     private static func stackingFallback(pieces: [Piece],
                                          total: Int) -> AssemblySolverResult {
@@ -440,7 +626,6 @@ enum AssemblySolver {
         var xCursor = 0
         var maxY = 1, maxZ = 1
         for piece in pieces {
-            // 选最扁的朝向并排
             let orientation = piece.orientations.min {
                 ($0.extents.y * $0.extents.z, $0.extents.x)
                     < ($1.extents.y * $1.extents.z, $1.extents.x)
@@ -454,13 +639,7 @@ enum AssemblySolver {
             maxY = max(maxY, orientation.extents.y)
             maxZ = max(maxZ, orientation.extents.z)
         }
-        let dims = Int3(max(xCursor, 1), maxY, maxZ)
-        let gaps = volume(dims) - total
-        return AssemblySolverResult(
-            dims: dims, placements: placements, gaps: gaps,
-            perfect: gaps == 0,
-            isCube: dims.x == dims.y && dims.y == dims.z,
-            timedOut: false, cancelled: false, usedFallback: true,
-            nodes: 0, boxesTried: 0)
+        return result(dims: Int3(max(xCursor, 1), maxY, maxZ),
+                      placements: placements, total: total)
     }
 }
