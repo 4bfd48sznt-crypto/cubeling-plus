@@ -3,13 +3,90 @@ import SceneKit
 import UIKit
 import QuartzCore
 
-/// 轻触觉反馈（添加/删除/选点/锁定等关键动作）
+/// 触觉反馈（v6）。
+/// iPad 本身无震动马达：用 Apple Pencil Pro 笔身触觉
+/// （iPadOS 18+ UICanvasFeedbackGenerator，吸附=alignment、
+/// 形状变化/完成=pathComplete，#available 守卫，低版本静默）；
+/// iPhone 用 UIImpactFeedbackGenerator。吸附与形状变化分开触发，
+/// 拖动中节流防连震。
 enum Haptics {
+    /// 画布视图弱引用（UICanvasFeedbackGenerator 需要绑定视图）
+    private static weak var canvasView: UIView?
+    private static var lastAlignmentAt: TimeInterval = 0
+    private static var lastShapeAt: TimeInterval = 0
+
+    static func registerCanvas(_ view: UIView) { canvasView = view }
+
     static func tap() {
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
     }
     static func success() {
         UINotificationFeedbackGenerator().notificationOccurred(.success)
+    }
+
+    /// 吸附到位（15°/层面对齐/刻度跨越）：Pencil alignment + iPhone 轻 impact
+    static func alignment(at point: CGPoint? = nil) {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - lastAlignmentAt > 0.07 else { return }
+        lastAlignmentAt = now
+        if #available(iOS 18.0, *), let view = canvasView {
+            UICanvasFeedbackGenerator(view: view)
+                .alignmentOccurred(at: point ?? CGPoint(x: view.bounds.midX,
+                                                         y: view.bounds.midY))
+        }
+        if UIDevice.current.userInterfaceIdiom == .phone {
+            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        }
+    }
+
+    /// 截面形状变化/完成：Pencil pathComplete + iPhone 较重 impact
+    static func shapeChanged(at point: CGPoint? = nil) {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - lastShapeAt > 0.09 else { return }
+        lastShapeAt = now
+        if #available(iOS 18.0, *), let view = canvasView {
+            UICanvasFeedbackGenerator(view: view)
+                .pathCompleted(at: point ?? CGPoint(x: view.bounds.midX,
+                                                     y: view.bounds.midY))
+        }
+        if UIDevice.current.userInterfaceIdiom == .phone {
+            UIImpactFeedbackGenerator(style: .heavy).impactOccurred()
+        }
+    }
+}
+
+/// SCNView 子类：手柄/箭头触摸优先于相机控制。
+/// touchesBegan 命中手柄（48pt 内）即锁定相机并接管拖动，
+/// 未命中走 super（SceneKit 原生旋转/缩放）。手指与 Pencil 同路。
+final class CubeSCNView: SCNView {
+    weak var coordinator: CubeSceneView.Coordinator?
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        if let touch = touches.first,
+           coordinator?.beginHandleTouch(at: touch.location(in: self)) == true {
+            return
+        }
+        super.touchesBegan(touches, with: event)
+    }
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        if coordinator?.isDraggingHandle == true, let touch = touches.first {
+            coordinator?.moveHandleTouch(to: touch.location(in: self))
+            return
+        }
+        super.touchesMoved(touches, with: event)
+    }
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        if coordinator?.isDraggingHandle == true, let touch = touches.first {
+            coordinator?.endHandleTouch(at: touch.location(in: self), cancelled: false)
+            return
+        }
+        super.touchesEnded(touches, with: event)
+    }
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        if coordinator?.isDraggingHandle == true, let touch = touches.first {
+            coordinator?.endHandleTouch(at: touch.location(in: self), cancelled: true)
+            return
+        }
+        super.touchesCancelled(touches, with: event)
     }
 }
 
@@ -34,7 +111,9 @@ struct CubeSceneView: UIViewRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator(store: store) }
 
     func makeUIView(context: Context) -> SCNView {
-        let view = SCNView()
+        let view = CubeSCNView()
+        view.coordinator = context.coordinator
+        Haptics.registerCanvas(view)
         view.allowsCameraControl = true
         view.autoenablesDefaultLighting = false
         view.backgroundColor = .clear
@@ -94,6 +173,12 @@ struct CubeSceneView: UIViewRepresentable {
                                          action: #selector(Coordinator.handleTap(_:)))
         tap.delegate = context.coordinator
         view.addGestureRecognizer(tap)
+
+        // Pencil 悬停（iPad Pro/Air M2 + Pencil Pro）：唤醒手柄 + 落点预览
+        let hover = UIHoverGestureRecognizer(
+            target: context.coordinator,
+            action: #selector(Coordinator.handleHover(_:)))
+        view.addGestureRecognizer(hover)
 
         context.coordinator.sync(force: true)
         return view
@@ -475,6 +560,23 @@ struct CubeSceneView: UIViewRepresentable {
         private var edgeNodes: [String: SCNNode] = [:]
         /// 方块节点键缓存，避免每次同步为每块拼 UUID 字符串
         private var cubeKeyCache: [UUID: String] = [:]
+        // v6 手柄/箭头 gizmo 状态
+        var handleNodes: [SCNNode] = []
+        var arrowNode: SCNNode?
+        var previewNode: SCNNode?
+        var handlesAwake = false
+        var collapseWork: DispatchWorkItem?
+        var lastHandleWakeRequest = 0
+        var dragKind: DragKind?
+        var dragStartPoint = CGPoint.zero
+        var dragLastPoint = CGPoint.zero
+        var dragStartRotation = 0.0
+        var dragStartOffset = 0.0
+        var dragSnapped = false
+        var suppressNextTap = false
+        var lastShapeSignature = ""
+        enum DragKind { case rotateHandle(Int), arrow }
+        var isDraggingHandle: Bool { dragKind != nil }
 
         init(store: StructureStore) { self.store = store }
 
@@ -495,6 +597,10 @@ struct CubeSceneView: UIViewRepresentable {
 
         /// 处理相机与拼合动画的外部请求（每次 SwiftUI 更新都检查）
         func handleExternalRequests(sectionCameraRequest: Int) {
+            if lastHandleWakeRequest != store.handleWakeRequest {
+                lastHandleWakeRequest = store.handleWakeRequest
+                wakeHandles()
+            }
             if lastSectionCameraRequest != sectionCameraRequest {
                 lastSectionCameraRequest = sectionCameraRequest
                 moveCameraToSectionFaceOn()
@@ -651,6 +757,7 @@ struct CubeSceneView: UIViewRepresentable {
         // MARK: 手势（模式分离，防误触）
 
         @objc func handleTap(_ gesture: UITapGestureRecognizer) {
+            if suppressNextTap { suppressNextTap = false; return }
             // 拼合演示期间防误触：点按不编辑（相机旋转/缩放仍可用）
             guard !store.assemblyActive, let view = sceneView else { return }
             let hits = view.hitTest(gesture.location(in: view),
@@ -855,6 +962,9 @@ struct CubeSceneView: UIViewRepresentable {
                 sectionPlaneNode?.isHidden = true
                 markerNodes.forEach { $0.isHidden = true }
                 pickLineNode?.isHidden = true
+                handleNodes.forEach { $0.isHidden = true }
+                arrowNode?.isHidden = true
+                previewNode?.isHidden = true
                 applyAssemblyProgress(internalProgress)
             } else {
                 updateSectionVisuals()
@@ -1177,6 +1287,7 @@ struct CubeSceneView: UIViewRepresentable {
                 sectionFillNode?.isHidden = true
                 sectionOutlineNode?.isHidden = true
                 sectionPlaneNode?.isHidden = true
+                arrowNode?.isHidden = true
                 return
             }
 
@@ -1266,6 +1377,17 @@ struct CubeSceneView: UIViewRepresentable {
                 outlineNode.isHidden = false
             }
 
+            // 拖动中截面形状变化（被切块数/填充顶点数变化）触发 pathComplete 震动
+            if store.continuousDragActive {
+                let signature = "\(cutCubes.count)|\(cutCurved.count)|\(fillVertices.count / 3)"
+                if !lastShapeSignature.isEmpty, signature != lastShapeSignature {
+                    Haptics.shapeChanged(at: dragLastPoint == .zero ? nil : dragLastPoint)
+                }
+                lastShapeSignature = signature
+            } else {
+                lastShapeSignature = ""
+            }
+
             // 半透明截面平面（可开关）
             let planeNode = ensureNode(&sectionPlaneNode, name: "section-plane", in: world)
             if store.showSectionPlane {
@@ -1293,6 +1415,7 @@ struct CubeSceneView: UIViewRepresentable {
             } else {
                 planeNode.isHidden = true
             }
+            updateArrowGizmo(plane: plane)
         }
 
         private func ensureNode(_ slot: inout SCNNode?, name: String, in world: SCNNode) -> SCNNode {
@@ -1319,7 +1442,15 @@ struct CubeSceneView: UIViewRepresentable {
 
         private func updatePickMarkers() {
             guard let world = worldNode else { return }
-            let points = store.pickedPoints
+            // 三点定面已完成：粉色圆球手柄（可拖旋转）替代小标记
+            if store.sectionKind == .threePoint, store.pickedPoints.count >= 3,
+               store.currentPlane != nil {
+                markerNodes.forEach { $0.isHidden = true }
+                updateHandleGizmos()
+            } else {
+                handleNodes.forEach { $0.isHidden = true }
+            }
+            let points = store.sectionHandlePoints
             while markerNodes.count < points.count {
                 let marker = SCNNode(geometry: SharedAssets.markerGeometry)
                 marker.name = "pick-marker"
@@ -1371,6 +1502,501 @@ struct CubeSceneView: UIViewRepresentable {
         }
     }
 }
+
+// MARK: - v6 截面 gizmo（圆球拖转 / 箭头拖移 / 自动收起 / Pencil 悬停预览）
+
+extension CubeSceneView.Coordinator {
+
+    /// 相机距离决定的手柄基础缩放（保持屏幕尺寸大致恒定）
+    private var gizmoBaseScale: Float {
+        guard let cameraNode else { return 1 }
+        let p = cameraNode.presentation.position
+        let dist = sqrt(p.x * p.x + p.y * p.y + p.z * p.z)
+        return min(1.7, max(0.75, dist / 17))
+    }
+
+    private func gizmoMaterial(color: UIColor, alpha: CGFloat = 1) -> SCNMaterial {
+        let mat = SCNMaterial()
+        mat.diffuse.contents = color.withAlphaComponent(alpha)
+        mat.emission.contents = color.withAlphaComponent(0.55)
+        mat.lightingModel = .constant
+        mat.readsFromDepthBuffer = false // 穿透显示，不被方块挡住
+        mat.writesToDepthBuffer = false
+        return mat
+    }
+
+    /// 三个粉色圆球手柄（白环、穿透显示），位置随旋转角更新
+    func updateHandleGizmos() {
+        guard let world = worldNode else { return }
+        while handleNodes.count < 3 {
+            let group = SCNNode()
+            group.name = "section-handle"
+            group.renderingOrder = 20
+            let sphere = SCNSphere(radius: 0.17)
+            sphere.segmentCount = 32
+            sphere.materials = [gizmoMaterial(color: Palette.pickMarker)]
+            let sphereNode = SCNNode(geometry: sphere)
+            sphereNode.name = "handle-sphere"
+            sphereNode.renderingOrder = 20
+            group.addChildNode(sphereNode)
+            let ring = SCNTorus(ringRadius: 0.24, pipeRadius: 0.022)
+            ring.ringSegmentCount = 48
+            ring.pipeSegmentCount = 12
+            ring.materials = [gizmoMaterial(color: .white)]
+            let ringNode = SCNNode(geometry: ring)
+            ringNode.name = "handle-ring"
+            ringNode.renderingOrder = 21
+            ringNode.constraints = [SCNBillboardConstraint()]
+            group.addChildNode(ringNode)
+            world.addChildNode(group)
+            handleNodes.append(group)
+        }
+        let points = store.sectionHandlePoints
+        for (i, node) in handleNodes.enumerated() {
+            guard i < points.count else { node.isHidden = true; continue }
+            node.isHidden = false
+            node.position = points[i].scn
+        }
+        applyHandleAppearance(animated: false)
+    }
+
+    /// 截面中心双向箭头（沿法线，Fusion 360 式）：拖移平移、单击翻转
+    func updateArrowGizmo(plane: Plane) {
+        guard let world = worldNode else { return }
+        if arrowNode == nil {
+            let group = SCNNode()
+            group.name = "section-arrow"
+            group.renderingOrder = 20
+            let orange = UIColor(red: 1, green: 0.45, blue: 0.05, alpha: 1)
+            let shaft = SCNCylinder(radius: 0.045, height: 2.3)
+            shaft.radialSegmentCount = 20
+            shaft.materials = [gizmoMaterial(color: orange)]
+            let shaftNode = SCNNode(geometry: shaft)
+            shaftNode.renderingOrder = 20
+            group.addChildNode(shaftNode)
+            for sign in [1.0, -1.0] {
+                let cone = SCNCone(topRadius: 0, bottomRadius: 0.15, height: 0.44)
+                cone.radialSegmentCount = 24
+                cone.materials = [gizmoMaterial(color: orange)]
+                let coneNode = SCNNode(geometry: cone)
+                coneNode.name = "arrow-cone"
+                coneNode.renderingOrder = 20
+                coneNode.position = SCNVector3(0, Float(sign * 1.36), 0)
+                if sign < 0 {
+                    coneNode.orientation = Quat(axis: .unitX, degrees: 180).scn
+                }
+                group.addChildNode(coneNode)
+            }
+            world.addChildNode(group)
+            arrowNode = group
+        }
+        guard let arrowNode = self.arrowNode else { return }
+        let sceneCenter = Vec3(0, 2, 0)
+        let center = sceneCenter - plane.normal * plane.signedDistance(to: sceneCenter)
+        arrowNode.position = center.scn
+        arrowNode.orientation = quaternion(from: .unitY, to: plane.normal)
+        arrowNode.isHidden = store.assemblyActive
+        applyHandleAppearance(animated: false)
+    }
+
+    /// 唤醒/收起外观：醒=大圆球不透明；睡=小圆点半透明不挡看图。
+    /// 停手 2.5 秒后 0.6 秒缓动收起（wakeHandles 重置计时）。
+    func applyHandleAppearance(animated: Bool) {
+        let base = gizmoBaseScale
+        let draggingIndex: Int? = {
+            if case .rotateHandle(let i) = dragKind { return i }
+            return nil
+        }()
+        let apply = {
+            for (i, node) in self.handleNodes.enumerated() where !node.isHidden {
+                let isDragging = draggingIndex == i
+                let scale = base * (isDragging ? 1.4 : (self.handlesAwake ? 1.0 : 0.38))
+                node.scale = SCNVector3(scale, scale, scale)
+                node.opacity = self.handlesAwake || isDragging ? 1 : 0.45
+                if let sphereNode = node.childNode(withName: "handle-sphere", recursively: false) {
+                    sphereNode.geometry?.materials = [self.gizmoMaterial(
+                        color: isDragging
+                            ? UIColor(red: 1, green: 0.45, blue: 0.05, alpha: 1)
+                            : Palette.pickMarker)]
+                }
+            }
+            if let arrowNode = self.arrowNode, !arrowNode.isHidden {
+                let isDraggingArrow: Bool = {
+                    if case .arrow = self.dragKind { return true }
+                    return false
+                }()
+                let scale = base * (isDraggingArrow ? 1.18 : (self.handlesAwake ? 1.0 : 0.55))
+                arrowNode.scale = SCNVector3(scale, scale, scale)
+                arrowNode.opacity = self.handlesAwake || isDraggingArrow ? 1 : 0.35
+            }
+        }
+        if animated {
+            SCNTransaction.begin()
+            SCNTransaction.animationDuration = 0.6
+            SCNTransaction.animationTimingFunction =
+                CAMediaTimingFunction(name: .easeInEaseOut)
+            apply()
+            SCNTransaction.commit()
+        } else {
+            SCNTransaction.begin()
+            SCNTransaction.animationDuration = 0
+            apply()
+            SCNTransaction.commit()
+        }
+        sceneView?.setNeedsDisplay()
+    }
+
+    /// 唤醒手柄并重置 2.5 秒收起计时（建立/拖动/松手/拖滑杆/触碰悬停）
+    func wakeHandles() {
+        let wasAwake = handlesAwake
+        handlesAwake = true
+        collapseWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.dragKind == nil else { return }
+            self.handlesAwake = false
+            self.applyHandleAppearance(animated: true)
+        }
+        collapseWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5, execute: work)
+        if !wasAwake { applyHandleAppearance(animated: true) }
+    }
+
+    // MARK: 屏幕投影与命中（48pt 触控半径，视觉收起后命中区不变）
+
+    private func project(_ point: Vec3) -> CGPoint? {
+        guard let view = sceneView else { return nil }
+        let projected = view.projectPoint(point.scn)
+        guard projected.z < 1 else { return nil }
+        return CGPoint(x: CGFloat(projected.x), y: CGFloat(projected.y))
+    }
+
+    /// 每世界单位对应的屏幕像素（在该点附近估算）
+    private func pixelsPerUnit(at point: Vec3, direction: Vec3) -> Double {
+        guard let a = project(point), let b = project(point + direction) else { return 40 }
+        return max(8, hypot(Double(b.x - a.x), Double(b.y - a.y)))
+    }
+
+    private func nearestHandle(at location: CGPoint) -> Int? {
+        guard store.sectionKind == .threePoint, store.pickedPoints.count >= 3,
+              store.currentPlane != nil else { return nil }
+        var best: (index: Int, distance: CGFloat)?
+        for (i, point) in store.sectionHandlePoints.enumerated() {
+            guard let screen = project(point) else { continue }
+            let d = hypot(location.x - screen.x, location.y - screen.y)
+            if d <= 48, best == nil || d < best!.distance { best = (i, d) }
+        }
+        return best?.index
+    }
+
+    private func arrowHit(at location: CGPoint) -> Bool {
+        guard let plane = store.currentPlane, !store.assemblyActive else { return false }
+        let sceneCenter = Vec3(0, 2, 0)
+        let center = sceneCenter - plane.normal * plane.signedDistance(to: sceneCenter)
+        guard let a = project(center - plane.normal * 1.55),
+              let b = project(center + plane.normal * 1.55) else { return false }
+        // 点到线段距离
+        let abx = b.x - a.x, aby = b.y - a.y
+        let length2 = abx * abx + aby * aby
+        let t = length2 > 0
+            ? min(1, max(0, ((location.x - a.x) * abx + (location.y - a.y) * aby) / length2))
+            : 0
+        let closest = CGPoint(x: a.x + abx * t, y: a.y + aby * t)
+        return hypot(location.x - closest.x, location.y - closest.y) <= 48
+    }
+
+    // MARK: 拖拽（拖球绕另两点旋转 / 拖箭头沿法线平移）
+
+    func beginHandleTouch(at location: CGPoint) -> Bool {
+        guard !store.assemblyActive, store.currentPlane != nil else { return false }
+        if let index = nearestHandle(at: location) {
+            store.setSectionDragIndex(index)
+            dragKind = .rotateHandle(index)
+        } else if arrowHit(at: location) {
+            dragKind = .arrow
+        } else {
+            return false
+        }
+        dragStartPoint = location
+        dragLastPoint = location
+        dragStartRotation = store.sectionRotation
+        dragStartOffset = store.sectionOffset
+        dragSnapped = false
+        sceneView?.allowsCameraControl = false // 拖手柄时锁定视角
+        store.beginContinuousDrag()
+        wakeHandles()
+        applyHandleAppearance(animated: false)
+        return true
+    }
+
+    func moveHandleTouch(to location: CGPoint) {
+        guard let dragKind else { return }
+        let delta = CGPoint(x: location.x - dragStartPoint.x,
+                            y: location.y - dragStartPoint.y)
+        switch dragKind {
+        case .rotateHandle:
+            moveRotateDrag(delta: delta, at: location)
+        case .arrow:
+            moveArrowDrag(delta: delta, at: location)
+        }
+        dragLastPoint = location
+    }
+
+    private func moveRotateDrag(delta: CGPoint, at location: CGPoint) {
+        let points = store.sectionHandlePoints
+        guard store.sectionDragIndex < points.count else { return }
+        let (a, b) = store.sectionAxisPoints
+        let axis = (b - a).normalized
+        let p = store.pickedPoints[store.sectionDragIndex]
+        let proj = a + axis * (p - a).dot(axis)
+        let radius = max(0.35, (p - proj).length)
+        // 切线方向（被拖点绕轴运动方向，取起始姿态）
+        let startPoint = proj + (p - proj).rotated(
+            around: axis, angle: dragStartRotation * Double.pi / 180)
+        let tangent = axis.cross((startPoint - proj).normalized).normalized
+        guard let screenA = project(startPoint),
+              let screenB = project(startPoint + tangent) else { return }
+        let tangentScreen = CGPoint(x: screenB.x - screenA.x, y: screenB.y - screenA.y)
+        let tangentLength = max(6, hypot(tangentScreen.x, tangentScreen.y))
+        // 屏幕位移投影到切线方向 -> 弧长 -> 角度
+        let alongTangent = (Double(delta.x) * Double(tangentScreen.x)
+                            + Double(delta.y) * Double(tangentScreen.y)) / Double(tangentLength)
+        let pixelsPerWorld = tangentLength // 切线为单位向量，投影长即 px/单位
+        var angle = dragStartRotation + (alongTangent / Double(pixelsPerWorld))
+            / radius * 180 / Double.pi
+        angle = min(180, max(-180, angle))
+
+        // 吸附：每 15°（±3° 内）+ 法线对齐坐标轴（±4° 内微调对齐）
+        var snapped = false
+        let nearest15 = (angle / 15).rounded() * 15
+        if abs(angle - nearest15) <= 3 {
+            angle = nearest15
+            snapped = true
+        } else if let aligned = axisAlignedAngle(near: angle) {
+            angle = aligned
+            snapped = true
+        }
+        if snapped && !dragSnapped { Haptics.alignment(at: location) }
+        dragSnapped = snapped
+        store.sectionRotation = angle
+        let readout = "绕另两点旋转 \(Int(angle.rounded()))°\(snapped ? " · 已吸附" : "")"
+        if store.sectionDragReadout != readout { store.sectionDragReadout = readout }
+    }
+
+    /// 在 angle ±5° 内找使截面法线最接近坐标轴的角度（差 <4° 才吸附）
+    private func axisAlignedAngle(near angle: Double) -> Double? {
+        guard let basePlane = baseThreePointPlane() else { return nil }
+        let (a, b) = store.sectionAxisPoints
+        let axis = (b - a).normalized
+        var best: (angle: Double, alignment: Double)?
+        var candidate = angle - 5
+        while candidate <= angle + 5 {
+            let n = basePlane.normal.rotated(
+                around: axis, angle: candidate * Double.pi / 180).normalized
+            let alignment = max(abs(n.x), abs(n.y), abs(n.z))
+            if best == nil || alignment > best!.alignment {
+                best = (candidate, alignment)
+            }
+            candidate += 0.5
+        }
+        guard let best, best.alignment > cos(4 * Double.pi / 180) else { return nil }
+        return best.angle
+    }
+
+    private func baseThreePointPlane() -> Plane? {
+        guard store.pickedPoints.count >= 3 else { return nil }
+        let a = store.pickedPoints[0], b = store.pickedPoints[1], c = store.pickedPoints[2]
+        let n = (b - a).cross(c - a)
+        guard n.length > 1e-6 else { return nil }
+        return Plane(normal: n.normalized, point: a)
+    }
+
+    private func moveArrowDrag(delta: CGPoint, at location: CGPoint) {
+        guard let plane = store.currentPlane else { return }
+        let sceneCenter = Vec3(0, 2, 0)
+        let center = sceneCenter - plane.normal * plane.signedDistance(to: sceneCenter)
+        guard let screenA = project(center),
+              let screenB = project(center + plane.normal) else { return }
+        let normalScreen = CGPoint(x: screenB.x - screenA.x, y: screenB.y - screenA.y)
+        let normalLength = max(6, hypot(normalScreen.x, normalScreen.y))
+        let alongNormal = (Double(delta.x) * Double(normalScreen.x)
+                           + Double(delta.y) * Double(normalScreen.y)) / Double(normalLength)
+        var offset = dragStartOffset + alongNormal / Double(normalLength)
+        offset = min(6, max(-6, offset))
+        // 吸附到半格层面对齐位置（±0.09 内）
+        var snapped = false
+        let nearestHalf = (offset * 2).rounded() / 2
+        if abs(offset - nearestHalf) <= 0.09 {
+            offset = nearestHalf
+            snapped = true
+        }
+        if snapped && !dragSnapped { Haptics.alignment(at: location) }
+        dragSnapped = snapped
+        store.sectionOffset = offset
+        let readout = String(format: "截面平移 %+.2f%@", offset, snapped ? " · 已吸附" : "")
+        if store.sectionDragReadout != readout { store.sectionDragReadout = readout }
+    }
+
+    func endHandleTouch(at location: CGPoint, cancelled: Bool) {
+        let moved = hypot(location.x - dragStartPoint.x, location.y - dragStartPoint.y)
+        let wasArrow: Bool = {
+            if case .arrow = dragKind { return true }
+            return false
+        }()
+        dragKind = nil
+        sceneView?.allowsCameraControl = true
+        store.endContinuousDrag()
+        store.sectionDragReadout = ""
+        wakeHandles() // 松手后保持大圆球，2.5 秒再收起
+        applyHandleAppearance(animated: false)
+        if wasArrow && !cancelled && moved < 8 {
+            // 单击箭头：翻转保留侧（Fusion 式），并抑制随后的 tap 选对象
+            suppressNextTap = true
+            store.flipSide.toggle()
+            store.toast = "已翻转保留侧"
+            Haptics.alignment(at: location)
+        } else if !cancelled && moved >= 8 {
+            Haptics.shapeChanged(at: location)
+        }
+    }
+
+    // MARK: Pencil 悬停（唤醒手柄 + 落点/选点预览）
+
+    @objc func handleHover(_ gesture: UIHoverGestureRecognizer) {
+        guard let view = sceneView, !store.assemblyActive else {
+            previewNode?.isHidden = true
+            return
+        }
+        switch gesture.state {
+        case .began, .changed:
+            let location = gesture.location(in: view)
+            if nearestHandle(at: location) != nil || arrowHit(at: location) {
+                wakeHandles()
+            }
+            updateHoverPreview(at: location)
+        default:
+            previewNode?.isHidden = true
+        }
+    }
+
+    private func updateHoverPreview(at location: CGPoint) {
+        guard let view = sceneView, let world = worldNode else { return }
+        guard store.mode == .add || store.mode == .sectionPick else {
+            previewNode?.isHidden = true
+            return
+        }
+        let hits = view.hitTest(location,
+                                options: [.searchMode: SCNHitTestSearchMode.all.rawValue])
+        var previewCenter: Vec3?
+        var previewOrientation = SCNQuaternion(0, 0, 0, 1)
+        var isPickPreview = false
+        for hit in hits {
+            guard let name = hit.node.name else { continue }
+            let point = Vec3(Double(hit.worldCoordinates.x),
+                             Double(hit.worldCoordinates.y),
+                             Double(hit.worldCoordinates.z))
+            let normal = Vec3(Double(hit.worldNormal.x),
+                              Double(hit.worldNormal.y),
+                              Double(hit.worldNormal.z))
+            if name.hasPrefix("cube:") {
+                let parts = name.split(separator: ":")
+                if parts.count == 3,
+                   let oid = UUID(uuidString: String(parts[1])),
+                   let bid = UUID(uuidString: String(parts[2])),
+                   let object = store.object(id: oid),
+                   let block = object.blocks.first(where: { $0.id == bid }) {
+                    if store.mode == .sectionPick {
+                        previewCenter = Vec3((point.x * 2).rounded() / 2,
+                                             (point.y * 2).rounded() / 2,
+                                             (point.z * 2).rounded() / 2)
+                        isPickPreview = true
+                    } else if let selected = store.selectedObject, selected.isEmpty {
+                        let ax = abs(normal.x), ay = abs(normal.y), az = abs(normal.z)
+                        let step: Vec3
+                        if ax >= ay && ax >= az { step = Vec3(normal.x >= 0 ? 1 : -1, 0, 0) }
+                        else if ay >= az { step = Vec3(0, normal.y >= 0 ? 1 : -1, 0) }
+                        else { step = Vec3(0, 0, normal.z >= 0 ? 1 : -1) }
+                        previewCenter = store.worldCenter(object: object, block: block) + step
+                    } else {
+                        let local = object.rotation.applyTranspose(normal)
+                        let ax = abs(local.x), ay = abs(local.y), az = abs(local.z)
+                        var d = Vec3.zero
+                        if ax >= ay && ax >= az { d = Vec3(local.x >= 0 ? 1 : -1, 0, 0) }
+                        else if ay >= az { d = Vec3(0, local.y >= 0 ? 1 : -1, 0) }
+                        else { d = Vec3(0, 0, local.z >= 0 ? 1 : -1) }
+                        previewCenter = store.worldCenter(object: object, block: block)
+                            + object.rotation.apply(d)
+                        previewOrientation = Quat.eulerDegrees(object.euler).scn
+                    }
+                }
+                break
+            } else if name == "floor" {
+                let n = Double(store.gridSize)
+                let cellX = min(max(Int(floor(point.x + n / 2)), 0), store.gridSize - 1)
+                let cellZ = min(max(Int(floor(point.z + n / 2)), 0), store.gridSize - 1)
+                if store.mode == .sectionPick {
+                    previewCenter = Vec3((point.x * 2).rounded() / 2, 0,
+                                         (point.z * 2).rounded() / 2)
+                    isPickPreview = true
+                } else if let selected = store.selectedObject, !selected.isCurved {
+                    if selected.isEmpty {
+                        previewCenter = Vec3(Double(cellX) - n / 2 + 0.5, 0.5,
+                                             Double(cellZ) - n / 2 + 0.5)
+                    } else {
+                        let localX = cellX - Int(selected.offset.x.rounded())
+                        let localZ = cellZ - Int(selected.offset.z.rounded())
+                        let topY = selected.blocks
+                            .filter { $0.x == localX && $0.z == localZ }
+                            .map { $0.y }.max() ?? -1
+                        previewCenter = Vec3(Double(cellX) - n / 2 + 0.5,
+                                             Double(topY) + 1.5,
+                                             Double(cellZ) - n / 2 + 0.5)
+                    }
+                }
+                break
+            }
+        }
+        guard let previewCenter else {
+            previewNode?.isHidden = true
+            return
+        }
+        if previewNode == nil {
+            let node = SCNNode()
+            node.name = "hover-preview"
+            node.renderingOrder = 15
+            world.addChildNode(node)
+            previewNode = node
+        }
+        guard let previewNode = self.previewNode else { return }
+        if isPickPreview {
+            let sphere = SCNSphere(radius: 0.13)
+            sphere.segmentCount = 24
+            let mat = SCNMaterial()
+            mat.diffuse.contents = Palette.pickMarker.withAlphaComponent(0.55)
+            mat.lightingModel = .constant
+            mat.readsFromDepthBuffer = false
+            mat.writesToDepthBuffer = false
+            sphere.materials = [mat]
+            previewNode.geometry = sphere
+            previewNode.orientation = SCNQuaternion(0, 0, 0, 1)
+        } else {
+            let box = SCNBox(width: 0.99, height: 0.99, length: 0.99, chamferRadius: 0.02)
+            let mat = SCNMaterial()
+            mat.diffuse.contents = Palette.uiColor(store.selectedColor)
+                .withAlphaComponent(0.38)
+            mat.emission.contents = Palette.uiColor(store.selectedColor)
+                .withAlphaComponent(0.25)
+            mat.lightingModel = .constant
+            mat.writesToDepthBuffer = false
+            box.materials = [mat]
+            previewNode.geometry = box
+            previewNode.orientation = previewOrientation
+        }
+        previewNode.position = previewCenter.scn
+        previewNode.isHidden = false
+        view.setNeedsDisplay()
+    }
+}
+
 
 extension UIColor {
     func darker(by factor: CGFloat) -> UIColor {
