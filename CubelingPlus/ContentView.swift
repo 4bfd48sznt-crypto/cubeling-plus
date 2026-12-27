@@ -1743,10 +1743,6 @@ struct AssemblySolverView: View {
                     }
                     .buttonStyle(PressableStyle())
                     if showSolverControls {
-                    Toggle(isOn: $store.solverPreferCube) {
-                        Text("优先拼成正方体").font(.subheadline)
-                    }
-                    .disabled(store.solverRunning)
                     Toggle(isOn: $store.solverAllowMirror) {
                         Text("允许镜像翻转").font(.subheadline)
                     }
@@ -1756,7 +1752,7 @@ struct AssemblySolverView: View {
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(Color.orange)
                     }
-                    Text("给几个方块多面体，自动算出无重叠拼成长方体/正方体的拼法，算好后逐个飞入正确位置；曲面体不参与。结果可撤销。")
+                    Text("给几个方块多面体，按包围盒表面积最少、体积最小的优先顺序自动算出无重叠拼法，算好后逐个飞入正确位置；曲面体不参与。结果可撤销。")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                     }
