@@ -1,4 +1,4 @@
-# 立方截面 CubelingPlus v7
+# 立方截面 CubelingPlus v8
 
 类似 Cubeling 的立方体搭建教育 app，SwiftUI + SceneKit 原生实现，无第三方依赖。
 iOS 16+，iPhone / iPad 通用（iPad 优先适配）。Bundle ID：`com.haoxiang.cubelingplus`
@@ -16,8 +16,9 @@ iOS 16+，iPhone / iPad 通用（iPad 优先适配）。Bundle ID：`com.haoxian
   后方实体保留、前方框架透明、截面多边形橙红填充（真实平面-立方体求交）
 - **立体拼合**：多多面体对象，锁定后不可增删，各自 90° 旋转/翻转/平移/任意角度
 - **曲面几何体**：圆柱/球体/圆台/圆环/空心管道，可调尺寸、锁定拼合，
-  参与自由截面（v7 解析光滑截面：球真圆、回转体二次曲线边界、
-  圆环等值线追踪；被切体后方实体色、截面橙红，无阶梯锯齿）
+  参与自由截面（解析光滑截面：球真圆、回转体二次曲线边界、
+  圆环等值线追踪；v8 被切体 CPU 几何裁剪、后方自身实体色、
+  截面橙红填充白描边，无阶梯锯齿、不用 shader）
 - **图形库**：12 种考公常见立体一键载入
 - **拍照生成**：相机/相册端侧分析轮廓明暗生成方块立体（近似，可手动修正）
 - **拼合动画**：对象自动散开再逐个顺序拼回（前一个落位震动+停顿，
@@ -29,10 +30,11 @@ iOS 16+，iPhone / iPad 通用（iPad 优先适配）。Bundle ID：`com.haoxian
   拖截面中心橙色箭头沿法线平移（单击翻转保留侧），与控制台滑杆双向同步；
   手柄停手 2.5 秒自动收起不挡看图，触碰/Pencil 悬停唤醒
 - **Apple Pencil Pro**：吸附/形状变化笔身触觉反馈（iPadOS 18+）、悬停预览落点、
-  捏合笔身切换模式；iPhone 用 impact 震动
+  捏合笔身在笔尖弹出原生式弧形工具调板（先显最近 3 个工具，
+  沿弧拖动/点中心钮展开全部 10 个）；iPhone 用 impact 震动
 - 颜色调色板、撤销/重做、自动保存（v1 存档自动迁移）、平面图/三视图
 
-详见 V2-NOTES.md、V3-NOTES.md、V4-NOTES.md、V5-NOTES.md 与 V6-NOTES.md。
+详见 V2-NOTES.md 至 V8-NOTES.md。
 
 ## 打包
 - Codemagic：根目录 `codemagic.yaml`，工作流 iOS Unsigned IPA（Mac mini M2）
