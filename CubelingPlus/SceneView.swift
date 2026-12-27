@@ -180,7 +180,11 @@ struct CubeSceneView: UIViewRepresentable {
             action: #selector(Coordinator.handleHover(_:)))
         view.addGestureRecognizer(hover)
 
-        context.coordinator.sync(force: true)
+        // v9.1：首帧先让界面上屏，场景同步放到下一轮 runloop，
+        // 避免大存档同步堵住启动帧被系统看门狗杀掉（黑屏闪退）
+        DispatchQueue.main.async { [weak coordinator = context.coordinator] in
+            coordinator?.sync(force: true)
+        }
         return view
     }
 
@@ -357,7 +361,7 @@ struct CubeSceneView: UIViewRepresentable {
         static func clippedCurvedGeometry(spec: CurvedSpec, color: Int,
                                           normalLocal: Vec3, dLocal: Double,
                                           coarse: Bool) -> SCNGeometry {
-            func q(_ v: Double) -> Int { Int((v * 10000).rounded()) }
+            func q(_ v: Double) -> Int { v.isFinite ? Int(min(1e9, max(-1e9, (v * 10000).rounded()))) : 0 }
             let key = "\(spec.kind.rawValue)|\(spec.radius)|\(spec.secondaryRadius)|\(spec.height)|\(color)|\(coarse)|\(q(normalLocal.x)),\(q(normalLocal.y)),\(q(normalLocal.z)),\(q(dLocal))"
             if key == lastClippedKey, let cached = lastClippedGeometry {
                 return cached
@@ -1369,7 +1373,7 @@ struct CubeSceneView: UIViewRepresentable {
                     let clipDLocal = plane.map { $0.d - $0.normal.dot(nodeOrigin) }
                     let clipKey: String
                     if cls == .cut, let n = clipNormalLocal, let d = clipDLocal {
-                        func q(_ v: Double) -> Int { Int((v * 10000).rounded()) }
+                        func q(_ v: Double) -> Int { v.isFinite ? Int(min(1e9, max(-1e9, (v * 10000).rounded()))) : 0 }
                         clipKey = "clip\(q(n.x)),\(q(n.y)),\(q(n.z)),\(q(d))|\(store.continuousDragActive)"
                     } else {
                         clipKey = "-"
