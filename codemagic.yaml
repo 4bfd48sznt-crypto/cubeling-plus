@@ -20,10 +20,16 @@ workflows:
             -configuration Release -sdk iphoneos \
             -destination 'generic/platform=iOS' -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
-          APP_PATH=$(find build/Build/Products -name "CubelingPlus.app" -type d | head -n 1)
-          test -n "$APP_PATH"
-          mkdir -p Payload && cp -R "$APP_PATH" Payload/
+          APP_PATH="build/Build/Products/Release-iphoneos/CubelingPlus.app"
+          test -d "$APP_PATH"
+          ls -la "$APP_PATH"
+          test -f "$APP_PATH/CubelingPlus"
+          BIN_SIZE=$(stat -f%z "$APP_PATH/CubelingPlus")
+          echo "Executable size: $BIN_SIZE"
+          test "$BIN_SIZE" -gt 100000
+          rm -rf Payload && mkdir -p Payload && cp -R "$APP_PATH" Payload/
           zip -r CubelingPlus-unsigned.ipa Payload
           ls -lh CubelingPlus-unsigned.ipa
+          unzip -l CubelingPlus-unsigned.ipa
     artifacts:
       - CubelingPlus-unsigned.ipa
