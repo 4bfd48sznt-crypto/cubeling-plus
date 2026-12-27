@@ -17,8 +17,8 @@ targets:
       path: CubelingPlus/Info.plist
       properties:
         CFBundleDisplayName: 立方截面
-        CFBundleShortVersionString: "5.0"
-        CFBundleVersion: "5"
+        CFBundleShortVersionString: "6.0"
+        CFBundleVersion: "6"
         UILaunchStoryboardName: ""
         CADisableMinimumFrameDurationOnPhone: true
         NSCameraUsageDescription: 拍照后在设备本地分析轮廓，生成方块立体图
@@ -39,8 +39,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.haoxiang.cubelingplus
         PRODUCT_NAME: CubelingPlus
-        MARKETING_VERSION: "5.0"
-        CURRENT_PROJECT_VERSION: "5"
+        MARKETING_VERSION: "6.0"
+        CURRENT_PROJECT_VERSION: "6"
         TARGETED_DEVICE_FAMILY: "1,2"
         SWIFT_VERSION: "5.0"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
