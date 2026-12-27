@@ -484,8 +484,7 @@ struct CardEditSheetView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                     Button {
                         onSave()
-                        showSaveCardSheet = false
-                        editingCard = nil
+                        onDismiss()
                     } label: {
                         Label(saveTitle, systemImage: "checkmark.circle.fill")
                             .font(.headline)
@@ -504,8 +503,7 @@ struct CardEditSheetView: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") {
-                        showSaveCardSheet = false
-                        editingCard = nil
+                        onDismiss()
                     }
                 }
             }
@@ -1501,11 +1499,11 @@ struct SectionSliderRow: View {
             HStack {
                 Text(title).font(.subheadline)
                 Spacer()
-                Text(String(format: format, value.wrappedValue))
+                Text(String(format: format, value))
                     .font(.subheadline.monospacedDigit().weight(.semibold))
                     .foregroundStyle(Color(red: 1, green: 0.32, blue: 0.05))
             }
-            Slider(value: value, in: range, step: step) { editing in
+            Slider(value: $value, in: range, step: step) { editing in
                 // 拖动中粗采样+节流同步保流畅，松手精细重算；
                 // 拖截面滑杆同时唤醒手柄（停手 2.5 秒自动收起）
                 if editing {
@@ -1516,7 +1514,7 @@ struct SectionSliderRow: View {
                     store.wakeSectionHandles()
                 }
             }
-            .onChange(of: value.wrappedValue) { newValue in
+            .onChange(of: value) { newValue in
                 // 跨越刻度（15°/半格）吸附震动：Pencil Pro 笔身触觉 / iPhone impact
                 guard let hapticTick, store.continuousDragActive else { return }
                 let tick = (newValue / hapticTick).rounded()
