@@ -453,7 +453,7 @@ final class StructureStore: ObservableObject {
 
     init() {
         load()
-        loadCards()
+        // v9.2：题卡延后到首帧后加载，启动路径只读当前存档
         if objects.isEmpty {
             objects = [Self.exampleObject(gridSize: gridSize)]
             selectedObjectID = objects.first?.id
@@ -1563,8 +1563,15 @@ final class StructureStore: ObservableObject {
         return result
     }
 
+    private var cardsLoaded = false
+    func loadCardsIfNeeded() {
+        guard !cardsLoaded else { return }
+        cardsLoaded = true
+        DispatchQueue.main.async { [weak self] in self?.loadCards() }
+    }
+
     private func loadCards() {
-        if let data = try? Data(contentsOf: cardsURL),
+        if let data = Self.readCapped(cardsURL),
            let decoded = try? JSONDecoder().decode([SavedCard].self, from: data) {
             cards = Array(decoded.prefix(100)).map { card in
                 var c = card
@@ -1686,8 +1693,22 @@ final class StructureStore: ObservableObject {
         }
     }
 
+    /// 读文件并限大小：异常大文件视为损坏，隔离改名后降级空场景，
+    /// 绝不让坏存档拖垮启动（v9.2 启动自检降级）
+    static func readCapped(_ url: URL, limit: Int = 5_000_000) -> Data? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let size = attrs[.size] as? NSNumber else { return nil }
+        if size.intValue > limit {
+            let bad = url.appendingPathExtension("bad")
+            try? FileManager.default.removeItem(at: bad)
+            try? FileManager.default.moveItem(at: url, to: bad)
+            return nil
+        }
+        return try? Data(contentsOf: url)
+    }
+
     private func load() {
-        if let data = try? Data(contentsOf: saveURL),
+        if let data = Self.readCapped(saveURL),
            let state = try? JSONDecoder().decode(SavedStateV2.self, from: data) {
             objects = Self.sanitizedObjects(state.objects)
             gridSize = min(12, max(4, state.gridSize))
@@ -1695,7 +1716,7 @@ final class StructureStore: ObservableObject {
             return
         }
         // v1 迁移：全部方块变成一个对象
-        if let data = try? Data(contentsOf: legacyURL),
+        if let data = Self.readCapped(legacyURL),
            let legacy = try? JSONDecoder().decode(SavedStateV1.self, from: data),
            !legacy.blocks.isEmpty {
             let blocks = legacy.blocks.map {
