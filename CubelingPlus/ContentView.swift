@@ -68,7 +68,7 @@ extension View {
     }
 }
 
-/// Apple Pencil Pro 捏合唤出/收起原生式浮动工具条
+/// Apple Pencil Pro 捏合唤出/收起原生式弧形工具调板
 /// （iPadOS 18+，低版本无此手势静默跳过；手指用户可用画布右下按钮）
 struct PencilSqueezeCycle: ViewModifier {
     var action: () -> Void
@@ -107,8 +107,11 @@ struct ContentView: View {
     @State private var pickedImage: UIImage?
     @State private var showPhotoSheet = false
     @State private var showPencilPalette = false
-    /// Pencil 最近悬停点（画布坐标），捏合时浮动工具条跟随此位置弹出
+    /// Pencil 最近悬停点（画布坐标），捏合时弧形调板以此为圆心弹出
     @State private var lastPencilHover: CGPoint?
+    /// 调板打开瞬间冻结的锚点（v8 修冲突：v7 锚点绑实时悬停点，
+    /// 笔一动浮条跟着跑、工具永远点不中；打开后锚点不再随笔移动）
+    @State private var paletteAnchor: CGPoint?
     @Environment(\.horizontalSizeClass) private var sizeClass
     @Namespace private var pillNamespace
 
@@ -251,9 +254,12 @@ struct ContentView: View {
         }
     }
 
-    /// Pencil Pro 捏合：唤出/收起原生式浮动工具条（再次捏合收起）
+    /// Pencil Pro 捏合：唤出/收起原生式弧形工具调板（再次捏合收起）
     private func togglePencilPalette() {
         guard tab == .scene3D, !store.assemblyActive else { return }
+        if !showPencilPalette {
+            paletteAnchor = lastPencilHover   // 冻结笔尖位置为弧心
+        }
         withAnimation(.spring(response: 0.38, dampingFraction: 0.72)) {
             showPencilPalette.toggle()
         }
@@ -275,8 +281,8 @@ struct ContentView: View {
         }
     }
 
-    /// 浮动工具条的工具清单（数据驱动，拓展只在此加一项，
-    /// 排布/分组分隔/两行自适应见 PencilPalette.swift）
+    /// 弧形调板的工具清单（数据驱动，拓展只在此加一项，
+    /// 最近 3 个优先显示、展开沿弧排布见 PencilPalette.swift）
     private var paletteItems: [PaletteItem] {
         var items: [PaletteItem] = EditMode.allCases.map { mode in
             PaletteItem(id: "mode-\(mode.rawValue)", title: mode.rawValue,
@@ -388,6 +394,9 @@ struct ContentView: View {
                 }
                 .transition(.opacity)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                // 调板打开时画布不接事件：CubeSCNView 触摸/相机手势
+                // 不再与调板按钮抢 Pencil 点按（v8 修冲突）
+                .allowsHitTesting(!showPencilPalette)
 
                 if tab == .scene3D {
                     statusPill
@@ -409,7 +418,7 @@ struct ContentView: View {
                     .allowsHitTesting(false)
                 }
 
-                // 手指用户手动唤出浮动工具条（右下角，不挡模型主体；
+                // 手指用户手动唤出弧形调板（右下角，不挡模型主体；
                 // 左撇子左手握笔时右下为非持笔侧）
                 if tab == .scene3D, !showPencilPalette {
                     VStack {
@@ -423,21 +432,22 @@ struct ContentView: View {
                                     .liquidGlass(in: Circle(), interactive: true)
                             }
                             .buttonStyle(PressableStyle())
-                            .accessibilityLabel("打开工具条")
+                            .accessibilityLabel("打开工具调板")
                         }
                     }
                     .padding(14)
                     .transition(.scale.combined(with: .opacity))
                 }
 
-                // 原生式浮动工具条：跟随 Pencil 悬停/捏合位置，
-                // 无位置时画布上方居中
+                // 原生式弧形工具调板：以捏合瞬间笔尖为弧心（冻结锚点），
+                // 无位置时画布中下部居中，弧朝上展开
                 if tab == .scene3D, showPencilPalette {
                     GeometryReader { geo in
                         PencilPaletteView(
                             items: paletteItems,
-                            anchor: lastPencilHover
-                                ?? CGPoint(x: geo.size.width / 2, y: 120),
+                            anchor: paletteAnchor
+                                ?? CGPoint(x: geo.size.width / 2,
+                                           y: geo.size.height * 0.68),
                             bounds: geo.size
                         ) {
                             withAnimation(.spring(response: 0.3,
@@ -451,8 +461,9 @@ struct ContentView: View {
                 }
             }
             .onContinuousHover { phase in
-                // 记录 Pencil/指针悬停点，捏合时浮条跟随笔尖弹出
-                if case .active(let location) = phase {
+                // 记录 Pencil/指针悬停点，捏合时弧形调板以笔尖为弧心；
+                // 调板打开期间不更新，避免锚点随笔漂移（v8 修冲突）
+                if !showPencilPalette, case .active(let location) = phase {
                     lastPencilHover = location
                 }
             }
