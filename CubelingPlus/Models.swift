@@ -326,7 +326,6 @@ final class StructureStore: ObservableObject {
 
     // MARK: 自动拼合求解状态（v9，后台搜索、界面只显示简洁等待）
     @Published private(set) var solverRunning = false
-    @Published var solverPreferCube = true
     @Published var solverAllowMirror = false
     /// 最近一次求解结果说明（尺寸/空缺/是否正方体），空为无
     @Published private(set) var solverResultText = ""
@@ -1299,7 +1298,8 @@ final class StructureStore: ObservableObject {
 
     // MARK: 自动拼合求解（v9）
     //
-    // 后台搜索无重叠拼成长方体/正方体的拼法，试错过程不展示，
+    // 后台搜索无重叠拼法（包围盒表面积最少为先、体积最小为次），
+    // 试错过程不展示，
     // 界面只显示简洁等待状态；算出后播放一般拼合动画，
     // 对象逐个飞入正确位置。结果可撤销。
 
@@ -1325,7 +1325,6 @@ final class StructureStore: ObservableObject {
             input.map { ($0.id, Set($0.cells)) },
             uniquingKeysWith: { first, _ in first })
         let options = AssemblySolverOptions(
-            preferCube: solverPreferCube,
             allowMirror: solverAllowMirror,
             timeLimit: total <= 64 ? 3.0 : 5.0)
         let token = SolverCancelToken()
@@ -1439,6 +1438,9 @@ final class StructureStore: ObservableObject {
             text = result.isCube
                 ? "拼成正方体 \(sizeText)，无空缺、无重叠"
                 : "拼成长方体 \(sizeText)，无空缺、无重叠"
+            if result.timedOut {
+                text += "（限时内当前最优，未证明表面积最小）"
+            }
         } else {
             text = "拼成 \(sizeText)，空缺 \(result.gaps) 格、无重叠"
             if result.usedFallback {
