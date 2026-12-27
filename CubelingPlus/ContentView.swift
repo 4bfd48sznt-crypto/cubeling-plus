@@ -88,7 +88,8 @@ struct PencilSqueezeCycle: ViewModifier {
 /// 设计：毛玻璃材质、大圆角卡片、克制描边/阴影、SF Symbols、
 /// 模式/页签胶囊用 matchedGeometry 滑动、面板与状态变化 spring 过渡。
 struct ContentView: View {
-    @StateObject private var store = StructureStore()
+    @ObservedObject var store: StructureStore
+    @State private var showSolverControls = false
     @State private var tab: ViewTab = .scene3D
     @State private var isometricRequest = 0
     @State private var sectionCameraRequest = 0
@@ -162,6 +163,7 @@ struct ContentView: View {
             }
         }
         .modifier(PencilSqueezeCycle { togglePencilPalette() })
+        .onAppear { store.loadCardsIfNeeded() }
         .animation(.spring(response: 0.4, dampingFraction: 0.86), value: showPanel)
         .animation(.spring(response: 0.38, dampingFraction: 0.85), value: store.toast)
         .onChange(of: store.toast) { newValue in
@@ -1481,6 +1483,22 @@ struct ContentView: View {
                 }
                 .buttonStyle(PressableStyle())
             }
+            Button {
+                withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+                    showSolverControls.toggle()
+                }
+            } label: {
+                HStack {
+                    Text("求解选项").font(.subheadline)
+                    Spacer()
+                    Image(systemName: showSolverControls ? "chevron.up" : "chevron.down")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .frame(minHeight: 36)
+            }
+            .buttonStyle(PressableStyle())
+            if showSolverControls {
             Toggle(isOn: $store.solverPreferCube) {
                 Text("优先拼成正方体").font(.subheadline)
             }
@@ -1497,6 +1515,7 @@ struct ContentView: View {
             Text("给几个方块多面体，自动算出无重叠拼成长方体/正方体的拼法，算好后逐个飞入正确位置；曲面体不参与。结果可撤销。")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
+            }
         }
     }
 
