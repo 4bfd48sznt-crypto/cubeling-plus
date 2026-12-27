@@ -285,43 +285,6 @@ struct CubeSceneView: UIViewRepresentable {
         private static var curvedGeometryCache: [String: SCNGeometry] = [:]
         private static var curvedOutlineCache: [String: SCNGeometry] = [:]
         private static var curvedMaterialCache: [String: SCNMaterial] = [:]
-        /// 带截面裁剪 shader 的材质（被切曲面体实体 + 其轮廓线），
-        /// 截面平面变化时统一更新 clipPlane uniform
-        private static var clipMaterials: [SCNMaterial] = []
-
-        /// fragment 裁剪：世界坐标在截面前方（n·p-d>0）的片元丢弃。
-        /// geometry 阶段算有符号距离 varying，fragment 丢弃；
-        /// clipPlane=(n.x,n.y,n.z,d)，默认 d 极大=不裁剪。
-        static func applyClipShader(to mat: SCNMaterial) {
-            mat.shaderModifiers = [
-                .geometry: """
-                varying float vClipDist;
-                uniform vec4 clipPlane;
-                #pragma body
-                vec4 clipWorldPos = u_modelTransform * vec4(_geometry.position, 1.0);
-                vClipDist = dot(clipWorldPos.xyz, clipPlane.xyz) - clipPlane.w;
-                """,
-                .fragment: """
-                varying float vClipDist;
-                #pragma body
-                if (vClipDist > 0.002) { discard_fragment(); }
-                """
-            ]
-            mat.setValue(NSValue(scnVector4: SCNVector4(0, 1, 0, 1e6)),
-                         forKey: "clipPlane")
-            clipMaterials.append(mat)
-        }
-
-        static func updateClipPlane(normal: Vec3, d: Double) {
-            let value = NSValue(scnVector4: SCNVector4(Float(normal.x),
-                                                       Float(normal.y),
-                                                       Float(normal.z),
-                                                       Float(d)))
-            for mat in clipMaterials {
-                mat.setValue(value, forKey: "clipPlane")
-            }
-        }
-
         static func curvedMaterial(color: Int, style: Style) -> SCNMaterial {
             let cacheKey = "\(color)|\(style)"
             if let cached = curvedMaterialCache[cacheKey] { return cached }
@@ -347,9 +310,12 @@ struct CubeSceneView: UIViewRepresentable {
                 mat.writesToDepthBuffer = false
                 mat.lightingModel = .constant
             case .cut:
-                // v7：被切曲面体保持自身实体色，shader 按截面平面裁掉
-                // 前方部分——后方实体 + 橙红截面面，不再整只半透明糊住
-                applyClipShader(to: mat)
+                // v8：被切曲面体保持自身实体色，几何在 CPU 端按截面
+                // 平面真实裁剪（clippedCurvedGeometry），不再用 shader——
+                // v7 shader 运行时编译失败时 SceneKit 回退品红色整球，
+                // 少爷真机实测截面颜色不区分。双面渲染避免切口内壁
+                // 因背面剔除透视，橙红填充盖住切口。
+                mat.isDoubleSided = true
             }
             return mat
         }
@@ -366,21 +332,257 @@ struct CubeSceneView: UIViewRepresentable {
             return geometry
         }
 
-        /// 曲面体轮廓线（带线色缓存版）
-        static func curvedOutlineGeometry(spec: CurvedSpec, lineColor: UIColor,
-                                          clipped: Bool = false) -> SCNGeometry {
+
+        // MARK: 被切曲面体 CPU 几何裁剪（v8，替代 shader）
+        //
+        // v7 用 shaderModifiers discard 裁前方，真机 shader 编译失败
+        // 整球回退品红色、截面橙红被盖住。v8 改为参数化网格逐三角
+        // Sutherland–Hodgman 裁剪：纯 CPU 数学、无运行时编译风险，
+        // 后方保持自身实体色，橙红填充盖切口。网格数千三角，
+        // 拖动中 coarse 降段数；单条缓存避免同平面重复裁剪。
+
+        private struct MeshVertex {
+            var p: Vec3
+            var n: Vec3
+            func lerped(to other: MeshVertex, t: Double) -> MeshVertex {
+                MeshVertex(p: p + (other.p - p) * t,
+                           n: (n + (other.n - n) * t).normalized)
+            }
+        }
+
+        private static var lastClippedKey = ""
+        private static var lastClippedGeometry: SCNGeometry?
+
+        /// 按截面平面裁剪后的曲面体几何（局部坐标，保留 n·q<=d 一侧）
+        static func clippedCurvedGeometry(spec: CurvedSpec, color: Int,
+                                          normalLocal: Vec3, dLocal: Double,
+                                          coarse: Bool) -> SCNGeometry {
+            func q(_ v: Double) -> Int { Int((v * 10000).rounded()) }
+            let key = "\(spec.kind.rawValue)|\(spec.radius)|\(spec.secondaryRadius)|\(spec.height)|\(color)|\(coarse)|\(q(normalLocal.x)),\(q(normalLocal.y)),\(q(normalLocal.z)),\(q(dLocal))"
+            if key == lastClippedKey, let cached = lastClippedGeometry {
+                return cached
+            }
+            var vertices: [SCNVector3] = []
+            var normals: [SCNVector3] = []
+            var indices: [Int32] = []
+            for tri in parametricTriangles(spec: spec, coarse: coarse) {
+                // Sutherland–Hodgman：逐边保留有符号距离 <=0 的部分
+                var poly = tri
+                var clipped: [MeshVertex] = []
+                for i in 0..<poly.count {
+                    let cur = poly[i]
+                    let prev = poly[(i + poly.count - 1) % poly.count]
+                    let dCur = normalLocal.dot(cur.p) - dLocal
+                    let dPrev = normalLocal.dot(prev.p) - dLocal
+                    if dCur <= 1e-9 {
+                        if dPrev > 1e-9 {
+                            clipped.append(prev.lerped(to: cur, t: dPrev / (dPrev - dCur)))
+                        }
+                        clipped.append(cur)
+                    } else if dPrev <= 1e-9 {
+                        clipped.append(prev.lerped(to: cur, t: dPrev / (dPrev - dCur)))
+                    }
+                }
+                poly = clipped
+                guard poly.count >= 3 else { continue }
+                let base = Int32(vertices.count)
+                for v in poly {
+                    vertices.append(v.p.scn)
+                    normals.append(v.n.scn)
+                }
+                for i in 1..<(poly.count - 1) {
+                    indices.append(base)
+                    indices.append(base + Int32(i))
+                    indices.append(base + Int32(i + 1))
+                }
+            }
+            let geometry = SCNGeometry(
+                sources: [SCNGeometrySource(vertices: vertices),
+                          SCNGeometrySource(normals: normals)],
+                elements: [SCNGeometryElement(indices: indices,
+                                              primitiveType: .triangles)])
+            geometry.materials = [curvedMaterial(color: color, style: .cut)]
+            lastClippedKey = key
+            lastClippedGeometry = geometry
+            return geometry
+        }
+
+        /// 曲面体参数化三角网格（局部坐标、解析法线），供 CPU 裁剪。
+        /// 与 makeCurvedGeometry 的原生几何同尺寸同朝向（轴为 Y）。
+        private static func parametricTriangles(spec: CurvedSpec,
+                                                coarse: Bool) -> [[MeshVertex]] {
+            var tris: [[MeshVertex]] = []
+            func quad(_ a: MeshVertex, _ b: MeshVertex,
+                      _ c: MeshVertex, _ d: MeshVertex) {
+                tris.append([a, b, c])
+                tris.append([a, c, d])
+            }
+            let radial = coarse ? 40 : 64
+            // 回转侧面：半径随 y 线性（圆柱/圆台/管道内外壁共用）
+            func side(radiusBottom rb: Double, radiusTop rt: Double,
+                      flip: Bool = false) {
+                let h = spec.height
+                let slope = (rt - rb) / h
+                func vertex(_ theta: Double, top: Bool) -> MeshVertex {
+                    let r = top ? rt : rb
+                    let y = top ? h / 2 : -h / 2
+                    var n = Vec3(cos(theta), -slope, sin(theta)).normalized
+                    if flip { n = -n }
+                    return MeshVertex(p: Vec3(cos(theta) * r, y, sin(theta) * r), n: n)
+                }
+                for i in 0..<radial {
+                    let t0 = Double(i) / Double(radial) * 2 * Double.pi
+                    let t1 = Double(i + 1) / Double(radial) * 2 * Double.pi
+                    if flip {
+                        quad(vertex(t0, top: false), vertex(t0, top: true),
+                             vertex(t1, top: true), vertex(t1, top: false))
+                    } else {
+                        quad(vertex(t0, top: false), vertex(t1, top: false),
+                             vertex(t1, top: true), vertex(t0, top: true))
+                    }
+                }
+            }
+            func disc(radius: Double, y: Double, up: Bool) {
+                let n = Vec3(0, up ? 1 : -1, 0)
+                let center = MeshVertex(p: Vec3(0, y, 0), n: n)
+                for i in 0..<radial {
+                    let t0 = Double(i) / Double(radial) * 2 * Double.pi
+                    let t1 = Double(i + 1) / Double(radial) * 2 * Double.pi
+                    let a = MeshVertex(p: Vec3(cos(t0) * radius, y, sin(t0) * radius), n: n)
+                    let b = MeshVertex(p: Vec3(cos(t1) * radius, y, sin(t1) * radius), n: n)
+                    tris.append(up ? [center, b, a] : [center, a, b])
+                }
+            }
+            func annulus(inner: Double, outer: Double, y: Double, up: Bool) {
+                let n = Vec3(0, up ? 1 : -1, 0)
+                func vertex(_ theta: Double, _ r: Double) -> MeshVertex {
+                    MeshVertex(p: Vec3(cos(theta) * r, y, sin(theta) * r), n: n)
+                }
+                for i in 0..<radial {
+                    let t0 = Double(i) / Double(radial) * 2 * Double.pi
+                    let t1 = Double(i + 1) / Double(radial) * 2 * Double.pi
+                    if up {
+                        quad(vertex(t0, inner), vertex(t0, outer),
+                             vertex(t1, outer), vertex(t1, inner))
+                    } else {
+                        quad(vertex(t0, inner), vertex(t1, inner),
+                             vertex(t1, outer), vertex(t0, outer))
+                    }
+                }
+            }
+            switch spec.kind {
+            case .sphere:
+                let latSteps = coarse ? 24 : 40
+                let lonSteps = coarse ? 36 : 60
+                func vertex(lat: Double, lon: Double) -> MeshVertex {
+                    let r = cos(lat) * spec.radius
+                    let p = Vec3(cos(lon) * r, sin(lat) * spec.radius, sin(lon) * r)
+                    return MeshVertex(p: p, n: p.normalized)
+                }
+                for i in 0..<latSteps {
+                    let lat0 = -Double.pi / 2 + Double(i) / Double(latSteps) * Double.pi
+                    let lat1 = -Double.pi / 2 + Double(i + 1) / Double(latSteps) * Double.pi
+                    for j in 0..<lonSteps {
+                        let lon0 = Double(j) / Double(lonSteps) * 2 * Double.pi
+                        let lon1 = Double(j + 1) / Double(lonSteps) * 2 * Double.pi
+                        quad(vertex(lat: lat0, lon: lon0), vertex(lat: lat0, lon: lon1),
+                             vertex(lat: lat1, lon: lon1), vertex(lat: lat1, lon: lon0))
+                    }
+                }
+            case .cylinder:
+                side(radiusBottom: spec.radius, radiusTop: spec.radius)
+                disc(radius: spec.radius, y: spec.height / 2, up: true)
+                disc(radius: spec.radius, y: -spec.height / 2, up: false)
+            case .frustum:
+                side(radiusBottom: spec.radius, radiusTop: spec.secondaryRadius)
+                disc(radius: spec.secondaryRadius, y: spec.height / 2, up: true)
+                disc(radius: spec.radius, y: -spec.height / 2, up: false)
+            case .pipe:
+                side(radiusBottom: spec.radius, radiusTop: spec.radius)
+                side(radiusBottom: spec.secondaryRadius,
+                     radiusTop: spec.secondaryRadius, flip: true)
+                annulus(inner: spec.secondaryRadius, outer: spec.radius,
+                        y: spec.height / 2, up: true)
+                annulus(inner: spec.secondaryRadius, outer: spec.radius,
+                        y: -spec.height / 2, up: false)
+            case .torus:
+                let uSteps = coarse ? 44 : 72
+                let vSteps = coarse ? 22 : 36
+                func vertex(u: Double, v: Double) -> MeshVertex {
+                    let ring = spec.radius + cos(v) * spec.secondaryRadius
+                    let p = Vec3(cos(u) * ring, sin(v) * spec.secondaryRadius,
+                                 sin(u) * ring)
+                    let n = Vec3(cos(v) * cos(u), sin(v), cos(v) * sin(u))
+                    return MeshVertex(p: p, n: n)
+                }
+                for i in 0..<uSteps {
+                    let u0 = Double(i) / Double(uSteps) * 2 * Double.pi
+                    let u1 = Double(i + 1) / Double(uSteps) * 2 * Double.pi
+                    for j in 0..<vSteps {
+                        let v0 = Double(j) / Double(vSteps) * 2 * Double.pi
+                        let v1 = Double(j + 1) / Double(vSteps) * 2 * Double.pi
+                        quad(vertex(u: u0, v: v0), vertex(u: u1, v: v0),
+                             vertex(u: u1, v: v1), vertex(u: u0, v: v1))
+                    }
+                }
+            }
+            return tris
+        }
+
+        /// 曲面体轮廓线（带线色缓存版，未裁剪）
+        static func curvedOutlineGeometry(spec: CurvedSpec, lineColor: UIColor) -> SCNGeometry {
             var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
             lineColor.getRed(&r, green: &g, blue: &b, alpha: &a)
-            let cacheKey = "\(spec.kind.rawValue)|\(spec.radius)|\(spec.secondaryRadius)|\(spec.height)|\(r)|\(g)|\(b)|\(clipped)"
+            let cacheKey = "\(spec.kind.rawValue)|\(spec.radius)|\(spec.secondaryRadius)|\(spec.height)|\(r)|\(g)|\(b)"
             if let cached = curvedOutlineCache[cacheKey] { return cached }
             if curvedOutlineCache.count > 96 { curvedOutlineCache.removeAll() }
-            let geometry = makeCurvedOutlineGeometry(spec: spec)
+            let geometry = outlineGeometry(segments: curvedOutlineSegments(spec: spec),
+                                           lineColor: lineColor)
+            curvedOutlineCache[cacheKey] = geometry
+            return geometry
+        }
+
+        /// 被切曲面体轮廓线：线段在 CPU 端按截面平面裁剪，只留后方
+        /// （v8 替代 v7 的裁剪 shader，shader 编译失败会整球品红）。
+        /// normalLocal/dLocal 为截面平面在对象局部坐标的方程 n·q=d，
+        /// 保留 n·q<=d 一侧，与实体裁剪/截面填充同一约定。
+        static func clippedOutlineGeometry(spec: CurvedSpec, lineColor: UIColor,
+                                           normalLocal: Vec3, dLocal: Double) -> SCNGeometry {
+            var kept: [(Vec3, Vec3)] = []
+            for (a, b) in curvedOutlineSegments(spec: spec) {
+                let da = normalLocal.dot(a) - dLocal
+                let db = normalLocal.dot(b) - dLocal
+                if da <= 1e-9 && db <= 1e-9 {
+                    kept.append((a, b))
+                } else if da <= 1e-9 || db <= 1e-9 {
+                    let t = da / (da - db)
+                    let hit = a + (b - a) * t
+                    kept.append(da <= 1e-9 ? (a, hit) : (hit, b))
+                }
+            }
+            return outlineGeometry(segments: kept, lineColor: lineColor)
+        }
+
+        private static func outlineGeometry(segments: [(Vec3, Vec3)],
+                                            lineColor: UIColor) -> SCNGeometry {
+            var vertices: [SCNVector3] = []
+            var indices: [Int32] = []
+            vertices.reserveCapacity(segments.count * 2)
+            indices.reserveCapacity(segments.count * 2)
+            for (a, b) in segments {
+                let base = Int32(vertices.count)
+                vertices.append(a.scn)
+                vertices.append(b.scn)
+                indices.append(base)
+                indices.append(base + 1)
+            }
+            let geometry = SCNGeometry(
+                sources: [SCNGeometrySource(vertices: vertices)],
+                elements: [SCNGeometryElement(indices: indices, primitiveType: .line)])
             let lineMat = SCNMaterial()
             lineMat.diffuse.contents = lineColor
             lineMat.lightingModel = .constant
-            if clipped { applyClipShader(to: lineMat) }
             geometry.materials = [lineMat]
-            curvedOutlineCache[cacheKey] = geometry
             return geometry
         }
 
@@ -388,9 +590,12 @@ struct CubeSceneView: UIViewRepresentable {
         static let sectionFillMaterial: SCNMaterial = {
             let mat = SCNMaterial()
             mat.diffuse.contents = Palette.sectionFill
-            mat.emission.contents = Palette.sectionFill.withAlphaComponent(0.45)
+            // v8：自发光拉满，橙红截面在任何光照/球体颜色下都醒目区分
+            mat.emission.contents = Palette.sectionFill
             mat.isDoubleSided = true
             mat.lightingModel = .constant
+            mat.writesToDepthBuffer = true
+            mat.readsFromDepthBuffer = true
             return mat
         }()
         static let sectionOutlineMaterial: SCNMaterial = {
@@ -444,8 +649,8 @@ struct CubeSceneView: UIViewRepresentable {
             }
         }
 
-        /// 曲面体轮廓线（前方/被切时框架呈现）：特征圆 + 纵线，无三角对角线
-        private static func makeCurvedOutlineGeometry(spec: CurvedSpec) -> SCNGeometry {
+        /// 曲面体轮廓线段（前方/被切时框架呈现）：特征圆 + 纵线，无三角对角线
+        private static func curvedOutlineSegments(spec: CurvedSpec) -> [(Vec3, Vec3)] {
             var segments: [(Vec3, Vec3)] = []
             func circle(radius: Double, y: Double, count: Int = 64) {
                 for i in 0..<count {
@@ -534,19 +739,7 @@ struct CubeSceneView: UIViewRepresentable {
                              yRange: (-spec.height / 2, spec.height / 2), angle: a)
                 }
             }
-            var vertices: [SCNVector3] = []
-            var indices: [Int32] = []
-            for (a, b) in segments {
-                let base = Int32(vertices.count)
-                vertices.append(a.scn)
-                vertices.append(b.scn)
-                indices.append(base)
-                indices.append(base + 1)
-            }
-            let geometry = SCNGeometry(
-                sources: [SCNGeometrySource(vertices: vertices)],
-                elements: [SCNGeometryElement(indices: indices, primitiveType: .line)])
-            return geometry
+            return segments
         }
 
         static let markerGeometry: SCNSphere = {
@@ -1170,7 +1363,18 @@ struct CubeSceneView: UIViewRepresentable {
                         style = .cut
                         styleName = "cut"
                     }
-                    let fingerprint = "\(spec.kind.rawValue)|\(spec.radius)|\(spec.secondaryRadius)|\(spec.height)|\(color)|\(styleName)|\(cls == .cut)"
+                    // v8：被切时指纹含截面平面（局部方程量化），平面一动
+                    // 就重裁几何；拖动中 coarse 降段数，松手精细重裁
+                    let clipNormalLocal = plane.map { rotation.applyTranspose($0.normal) }
+                    let clipDLocal = plane.map { $0.d - $0.normal.dot(nodeOrigin) }
+                    let clipKey: String
+                    if cls == .cut, let n = clipNormalLocal, let d = clipDLocal {
+                        func q(_ v: Double) -> Int { Int((v * 10000).rounded()) }
+                        clipKey = "clip\(q(n.x)),\(q(n.y)),\(q(n.z)),\(q(d))|\(store.continuousDragActive)"
+                    } else {
+                        clipKey = "-"
+                    }
+                    let fingerprint = "\(spec.kind.rawValue)|\(spec.radius)|\(spec.secondaryRadius)|\(spec.height)|\(color)|\(styleName)|\(clipKey)"
                     let node: SCNNode
                     if let existing = curvedNodes[object.id] {
                         node = existing
@@ -1192,18 +1396,33 @@ struct CubeSceneView: UIViewRepresentable {
                     }
                     node.position = SCNVector3(0, 0, 0)
                     if curvedStyles[object.id] != fingerprint {
-                        node.geometry = SharedAssets.curvedGeometry(spec: spec, color: color, style: style)
+                        if cls == .cut, let n = clipNormalLocal, let d = clipDLocal {
+                            // CPU 裁剪几何：后方自身实体色，前方真实消失，
+                            // 橙红填充盖切口（v8，不用 shader）
+                            node.geometry = SharedAssets.clippedCurvedGeometry(
+                                spec: spec, color: color,
+                                normalLocal: n, dLocal: d,
+                                coarse: store.continuousDragActive)
+                        } else {
+                            node.geometry = SharedAssets.curvedGeometry(
+                                spec: spec, color: color, style: style)
+                        }
                         curvedStyles[object.id] = fingerprint
-                        // 前方/被切：特征轮廓线框架（被切用品红）
+                        // 前方：特征轮廓线框架；被切：只留后方轮廓线，
+                        // 用自身深色（不再用品红，避免与选点标记混淆）
                         node.childNode(withName: "curved-edge", recursively: false)?
                             .removeFromParentNode()
                         if cls != .behind {
-                            let outline = SharedAssets.curvedOutlineGeometry(
-                                spec: spec,
-                                lineColor: cls == .cut
-                                    ? Palette.pickMarker
-                                    : Palette.uiColor(color).darker(by: 0.3),
-                                clipped: cls == .cut)
+                            let lineColor = Palette.uiColor(color).darker(by: 0.3)
+                            let outline: SCNGeometry
+                            if cls == .cut, let n = clipNormalLocal, let d = clipDLocal {
+                                outline = SharedAssets.clippedOutlineGeometry(
+                                    spec: spec, lineColor: lineColor,
+                                    normalLocal: n, dLocal: d)
+                            } else {
+                                outline = SharedAssets.curvedOutlineGeometry(
+                                    spec: spec, lineColor: lineColor)
+                            }
                             let edgeNode = SCNNode(geometry: outline)
                             edgeNode.name = "curved-edge"
                             edgeNode.renderingOrder = 6
@@ -1384,7 +1603,8 @@ struct CubeSceneView: UIViewRepresentable {
                 guard polygon.count >= 3 else { continue }
                 let base = Int32(fillVertices.count)
                 for point in polygon {
-                    fillVertices.append(point.scn)
+                    // 沿法向微抬 0.003，避免与被切实体切口边缘 z-fighting
+                    fillVertices.append((point + plane.normal * 0.003).scn)
                     fillNormals.append(plane.normal.scn)
                 }
                 for i in 1..<(polygon.count - 1) {
@@ -1394,15 +1614,14 @@ struct CubeSceneView: UIViewRepresentable {
                 }
                 for i in 0..<polygon.count {
                     let obase = Int32(outlineVertices.count)
-                    outlineVertices.append(polygon[i].scn)
-                    outlineVertices.append(polygon[(i + 1) % polygon.count].scn)
+                    outlineVertices.append((polygon[i] + plane.normal * 0.006).scn)
+                    outlineVertices.append((polygon[(i + 1) % polygon.count] + plane.normal * 0.006).scn)
                     outlineIndices.append(obase)
                     outlineIndices.append(obase + 1)
                 }
             }
 
-            // 被切曲面体实体裁剪平面与截面同步
-            SharedAssets.updateClipPlane(normal: plane.normal, d: plane.d)
+            // 被切曲面体实体已在 syncObjectsAndCubes 里按同一平面 CPU 裁剪
             // 曲面体截面填充（v7 解析光滑轮廓三角化，含管道环形内孔/
             // 圆环双区域）；拖动中边界段数减半保流畅，松手精细重算
             for cut in cutCurved {
@@ -1413,15 +1632,15 @@ struct CubeSceneView: UIViewRepresentable {
                 for tri in result.triangles where tri.count == 3 {
                     let base = Int32(fillVertices.count)
                     for point in tri {
-                        fillVertices.append(point.scn)
+                        fillVertices.append((point + plane.normal * 0.003).scn)
                         fillNormals.append(plane.normal.scn)
                     }
                     fillIndices += [base, base + 1, base + 2]
                 }
                 for (a, b) in result.boundary {
                     let obase = Int32(outlineVertices.count)
-                    outlineVertices.append(a.scn)
-                    outlineVertices.append(b.scn)
+                    outlineVertices.append((a + plane.normal * 0.006).scn)
+                    outlineVertices.append((b + plane.normal * 0.006).scn)
                     outlineIndices.append(obase)
                     outlineIndices.append(obase + 1)
                 }
