@@ -219,6 +219,9 @@ struct SectionState: Codable, Equatable {
     var axisPosition: Double
     var flipSide: Bool
     var showPlane: Bool
+    /// v6：三点拖动旋转角与被拖点序号（可选，旧题卡无此键可正常解码）
+    var rotation: Double?
+    var dragIndex: Int?
 }
 
 /// 题卡：当前立体（多对象+曲面体）+ 截面 + 相机视角 + 名称/来源备注
@@ -283,6 +286,18 @@ final class StructureStore: ObservableObject {
     @Published var flipSide: Bool = false {
         didSet { revision += 1 }
     }
+    /// v6 三点定面单点拖动旋转：绕另两点连线转过的角度（度），
+    /// 与控制台旋转滑杆双向同步；被拖点序号 sectionDragIndex（默认第 3 点）
+    @Published var sectionRotation: Double = 0 {
+        didSet { revision += 1 }
+    }
+    @Published private(set) var sectionDragIndex: Int = 2
+    /// 拖动手柄/箭头时的顶部读数（角度/平移距离），空字符串不显示；
+    /// 只在取整值变化时更新，避免拖动中高频刷新 SwiftUI
+    @Published var sectionDragReadout: String = ""
+    /// 手柄唤醒信号（截面建立/拖滑杆/松手时 +1，SceneKit 层据此放大手柄并重置收起计时）
+    @Published private(set) var handleWakeRequest: Int = 0
+    func wakeSectionHandles() { handleWakeRequest += 1 }
     @Published var showSectionPlane: Bool = true {
         didSet { revision += 1 }
     }
@@ -353,6 +368,8 @@ final class StructureStore: ObservableObject {
         var axisChoice: Int
         var axisPosition: Double
         var flipSide: Bool
+        var sectionRotation: Double
+        var sectionDragIndex: Int
     }
     private func makeSnapshot() -> Snapshot {
         Snapshot(objects: objects, selectedObjectID: selectedObjectID,
@@ -360,7 +377,8 @@ final class StructureStore: ObservableObject {
                  pickedPointOwners: pickedPointOwners,
                  sectionOffset: sectionOffset, sectionAngle: sectionAngle,
                  axisChoice: axisChoice, axisPosition: axisPosition,
-                 flipSide: flipSide)
+                 flipSide: flipSide, sectionRotation: sectionRotation,
+                 sectionDragIndex: sectionDragIndex)
     }
     private func restoreSnapshot(_ snap: Snapshot) {
         objects = snap.objects
@@ -373,6 +391,8 @@ final class StructureStore: ObservableObject {
         axisChoice = snap.axisChoice
         axisPosition = snap.axisPosition
         flipSide = snap.flipSide
+        sectionRotation = snap.sectionRotation
+        sectionDragIndex = snap.sectionDragIndex
         validateSectionConsistency()
     }
     /// 截面一致性校验（删除/清空/撤销/重做后调用）：
@@ -398,6 +418,8 @@ final class StructureStore: ObservableObject {
         pickedPointOwners = []
         sectionOffset = 0
         sectionAngle = 0
+        sectionRotation = 0
+        sectionDragReadout = ""
         flipSide = false
         if mode == .sectionPick { mode = .view }
     }
@@ -472,8 +494,20 @@ final class StructureStore: ObservableObject {
             let a = pickedPoints[0], b = pickedPoints[1], c = pickedPoints[2]
             let n = (b - a).cross(c - a)
             guard n.length > 1e-6 else { return nil }
-            let unit = n.normalized
-            plane = Plane(normal: unit, point: a + unit * sectionOffset)
+            var unit = n.normalized
+            var anchor = a
+            if sectionRotation != 0 {
+                // 单点拖动旋转：绕另两点连线（转轴）旋转法线，
+                // 平面锚点取转轴上一点，保证平面始终过转轴
+                let others = sectionAxisPoints
+                let axis = (others.1 - others.0).normalized
+                if axis.length > 0.5 {
+                    unit = unit.rotated(around: axis,
+                                        angle: sectionRotation * Double.pi / 180).normalized
+                    anchor = others.0
+                }
+            }
+            plane = Plane(normal: unit, point: anchor + unit * sectionOffset)
         case .twoPoint:
             guard pickedPoints.count >= 2 else { return nil }
             let a = pickedPoints[0], b = pickedPoints[1]
@@ -495,6 +529,49 @@ final class StructureStore: ObservableObject {
         guard sectionKind == .threePoint, pickedPoints.count >= 3 else { return false }
         let a = pickedPoints[0], b = pickedPoints[1], c = pickedPoints[2]
         return (b - a).cross(c - a).length <= 1e-6
+    }
+
+    /// 三点定面转轴两端点（被拖点之外的两点）
+    var sectionAxisPoints: (Vec3, Vec3) {
+        let others = pickedPoints.enumerated()
+            .filter { $0.offset != sectionDragIndex }.map { $0.element }
+        guard others.count >= 2 else { return (.zero, .unitX) }
+        return (others[0], others[1])
+    }
+
+    /// 手柄显示位置：被拖点随旋转角绕转轴移动，其余点原位。
+    /// 选点未满时即已选点原位。
+    var sectionHandlePoints: [Vec3] {
+        guard sectionKind == .threePoint, pickedPoints.count >= 3,
+              sectionRotation != 0 else { return pickedPoints }
+        let (a, b) = sectionAxisPoints
+        let axis = (b - a).normalized
+        guard axis.length > 0.5, sectionDragIndex < pickedPoints.count else {
+            return pickedPoints
+        }
+        var points = pickedPoints
+        let p = points[sectionDragIndex]
+        let proj = a + axis * (p - a).dot(axis)
+        points[sectionDragIndex] = proj + (p - proj).rotated(
+            around: axis, angle: sectionRotation * Double.pi / 180)
+        return points
+    }
+
+    /// 把当前旋转角烘焙进被拖点坐标并清零（换拖另一个点/重新选点前调用），
+    /// 保证截面平面不变、后续旋转以新姿态为基准
+    func bakeSectionRotation() {
+        guard sectionKind == .threePoint, pickedPoints.count >= 3,
+              sectionRotation != 0 else { sectionRotation = 0; return }
+        pickedPoints = sectionHandlePoints
+        sectionRotation = 0
+    }
+
+    /// 切换被拖点（先烘焙旧旋转，平面不跳变）
+    func setSectionDragIndex(_ index: Int) {
+        guard index >= 0, index < 3, index != sectionDragIndex else { return }
+        bakeSectionRotation()
+        sectionDragIndex = index
+        revision += 1
     }
 
     private var overlapCacheKey: Int = 0
@@ -1017,6 +1094,8 @@ final class StructureStore: ObservableObject {
         pickedPointOwners = []
         sectionOffset = 0
         sectionAngle = 0
+        sectionRotation = 0
+        sectionDragIndex = 2
         flipSide = false
         mode = .sectionPick
         toast = kind == .threePoint ? "依次点 3 个顶点/面心定截面" : "依次点 2 个点定截面"
@@ -1029,6 +1108,8 @@ final class StructureStore: ObservableObject {
         pickedPointOwners = []
         sectionOffset = 0
         sectionAngle = 0
+        sectionRotation = 0
+        sectionDragReadout = ""
         flipSide = false
         if mode == .sectionPick { mode = .view }
         revision += 1
@@ -1061,7 +1142,8 @@ final class StructureStore: ObservableObject {
                 mode = .sectionPick
             } else {
                 mode = .view
-                toast = "截面已生成，可拖滑杆平行移动/翻转保留侧"
+                toast = "截面已生成：拖粉色圆球旋转、拖箭头平移，或用控制台滑杆"
+                wakeSectionHandles()
             }
         } else {
             toast = "已选 \(pickedPoints.count)/\(needed) 点"
@@ -1211,7 +1293,8 @@ final class StructureStore: ObservableObject {
                      pickedPointOwners: pickedPointOwners,
                      offset: sectionOffset, angle: sectionAngle,
                      axisChoice: axisChoice, axisPosition: axisPosition,
-                     flipSide: flipSide, showPlane: showSectionPlane)
+                     flipSide: flipSide, showPlane: showSectionPlane,
+                     rotation: sectionRotation, dragIndex: sectionDragIndex)
     }
 
     /// 保存题卡第一步：记下名称/来源，请求 SceneKit 层回填当前相机位姿；
@@ -1262,6 +1345,8 @@ final class StructureStore: ObservableObject {
         axisPosition = card.section.axisPosition
         flipSide = card.section.flipSide
         showSectionPlane = card.section.showPlane
+        sectionRotation = card.section.rotation ?? 0
+        sectionDragIndex = card.section.dragIndex ?? 2
         mode = .view
         validateSectionConsistency()
         if let camera = card.camera {
