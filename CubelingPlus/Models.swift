@@ -1322,7 +1322,8 @@ final class StructureStore: ObservableObject {
             ($0.id, $0.blocks.map { Int3($0.x, $0.y, $0.z) })
         }
         let fingerprint: [UUID: Set<Int3>] = Dictionary(
-            uniqueKeysWithValues: input.map { ($0.id, Set($0.cells)) })
+            input.map { ($0.id, Set($0.cells)) },
+            uniquingKeysWith: { first, _ in first })
         let options = AssemblySolverOptions(
             preferCube: solverPreferCube,
             allowMirror: solverAllowMirror,
@@ -1514,10 +1515,63 @@ final class StructureStore: ObservableObject {
         return dir.appendingPathComponent("cards-v1.json")
     }
 
+
+    // MARK: 存档清洗（v9.1 启动加固）
+    /// 旧存档/异常数据清洗：非有限数、超大坐标、重复 ID、超量方块
+    /// 一律钳制/去重/截断，杜绝首帧 SceneKit 同步时崩溃或看门狗杀进程。
+    static func sanitizedObjects(_ input: [PolyObject]) -> [PolyObject] {
+        func finite(_ v: Double, _ limit: Double) -> Double {
+            v.isFinite ? min(limit, max(-limit, v)) : 0
+        }
+        var seenObjects = Set<UUID>()
+        var seenBlocks = Set<UUID>()
+        var totalBlocks = 0
+        var result: [PolyObject] = []
+        for var object in input.prefix(64) {
+            if seenObjects.contains(object.id) { object.id = UUID() }
+            seenObjects.insert(object.id)
+            object.colorIndex = ((object.colorIndex % Palette.count) + Palette.count) % Palette.count
+            object.offset = Vec3(finite(object.offset.x, 64),
+                                 finite(object.offset.y, 64),
+                                 finite(object.offset.z, 64))
+            object.euler = Vec3(finite(object.euler.x, 3600),
+                                finite(object.euler.y, 3600),
+                                finite(object.euler.z, 3600))
+            if var spec = object.curved {
+                spec.radius = finite(spec.radius, 10)
+                spec.secondaryRadius = finite(spec.secondaryRadius, 10)
+                spec.height = finite(spec.height, 20)
+                object.curved = spec.clamped
+                object.blocks = []
+            } else {
+                var blocks: [CubeBlock] = []
+                for var block in object.blocks {
+                    if totalBlocks >= 2000 { break }
+                    if seenBlocks.contains(block.id) { block.id = UUID() }
+                    seenBlocks.insert(block.id)
+                    block.x = min(64, max(-64, block.x))
+                    block.y = min(64, max(-64, block.y))
+                    block.z = min(64, max(-64, block.z))
+                    block.colorIndex = ((block.colorIndex % Palette.count) + Palette.count) % Palette.count
+                    blocks.append(block)
+                    totalBlocks += 1
+                }
+                object.blocks = blocks
+            }
+            result.append(object)
+        }
+        return result
+    }
+
     private func loadCards() {
         if let data = try? Data(contentsOf: cardsURL),
            let decoded = try? JSONDecoder().decode([SavedCard].self, from: data) {
-            cards = decoded.sorted { $0.createdAt > $1.createdAt }
+            cards = Array(decoded.prefix(100)).map { card in
+                var c = card
+                c.objects = Self.sanitizedObjects(card.objects)
+                c.gridSize = min(12, max(4, card.gridSize))
+                return c
+            }.sorted { $0.createdAt > $1.createdAt }
         }
     }
 
@@ -1571,7 +1625,7 @@ final class StructureStore: ObservableObject {
     /// 打开题卡：恢复对象/截面/相机；先入撤销栈，可撤销回打开前状态
     func openCard(_ card: SavedCard) {
         pushUndo()
-        objects = card.objects
+        objects = Self.sanitizedObjects(card.objects)
         gridSize = min(12, max(4, card.gridSize))
         selectedObjectID = card.selectedObjectID.flatMap { id in
             objects.contains(where: { $0.id == id }) ? id : objects.first?.id
@@ -1635,7 +1689,7 @@ final class StructureStore: ObservableObject {
     private func load() {
         if let data = try? Data(contentsOf: saveURL),
            let state = try? JSONDecoder().decode(SavedStateV2.self, from: data) {
-            objects = state.objects
+            objects = Self.sanitizedObjects(state.objects)
             gridSize = min(12, max(4, state.gridSize))
             selectedObjectID = state.selectedObjectID
             return
