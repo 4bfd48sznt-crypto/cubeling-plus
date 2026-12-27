@@ -68,6 +68,21 @@ extension View {
     }
 }
 
+/// Apple Pencil Pro 捏合切模式（iPadOS 18+，低版本无此手势静默跳过）
+struct PencilSqueezeCycle: ViewModifier {
+    var action: () -> Void
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if #available(iOS 18.0, *) {
+            content.onPencilSqueeze { phase in
+                if phase == .ended { action() }
+            }
+        } else {
+            content
+        }
+    }
+}
+
 /// 主界面 v2：iPad 右侧面板优先，iPhone 底部面板。
 /// 设计：毛玻璃材质、大圆角卡片、克制描边/阴影、SF Symbols、
 /// 模式/页签胶囊用 matchedGeometry 滑动、面板与状态变化 spring 过渡。
@@ -139,6 +154,7 @@ struct ContentView: View {
                 .zIndex(10)
             }
         }
+        .modifier(PencilSqueezeCycle { cycleModeByPencilSqueeze() })
         .animation(.spring(response: 0.4, dampingFraction: 0.86), value: showPanel)
         .animation(.spring(response: 0.38, dampingFraction: 0.85), value: store.toast)
         .onChange(of: store.toast) { newValue in
@@ -231,6 +247,26 @@ struct ContentView: View {
         }
     }
 
+    /// Pencil Pro 捏合：依次切换 查看->添加->删除->上色->选截面点
+    private func cycleModeByPencilSqueeze() {
+        guard tab == .scene3D, !store.assemblyActive else { return }
+        let modes = EditMode.allCases
+        let next = modes[((modes.firstIndex(of: store.mode) ?? 0) + 1) % modes.count]
+        withAnimation(.spring(response: 0.35, dampingFraction: 0.82)) {
+            if next == .sectionPick {
+                if store.sectionKind.neededPoints == 0 {
+                    store.beginSectionPicking(kind: .threePoint)
+                } else {
+                    store.mode = .sectionPick
+                }
+            } else {
+                store.mode = next
+            }
+        }
+        store.toast = "已切换到「\(next.rawValue)」模式"
+        Haptics.alignment()
+    }
+
     /// 题卡保存/改名表单（有明确取消/保存，防误触）
     private func cardEditSheet(title: String, saveTitle: String,
                                onSave: @escaping () -> Void) -> some View {
@@ -308,6 +344,20 @@ struct ContentView: View {
                     statusPill
                         .padding(14)
                         .transition(.opacity.combined(with: .move(edge: .top)))
+                }
+                if tab == .scene3D, !store.sectionDragReadout.isEmpty {
+                    VStack {
+                        Text(store.sectionDragReadout)
+                            .font(.headline.monospacedDigit())
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 10)
+                            .liquidGlass(in: Capsule())
+                        Spacer()
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 14)
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+                    .allowsHitTesting(false)
                 }
             }
             .background(Color(uiColor: .secondarySystemGroupedBackground),
@@ -523,6 +573,19 @@ struct ContentView: View {
             .animation(.spring(response: 0.4, dampingFraction: 0.88), value: store.objects.count)
             .animation(.spring(response: 0.4, dampingFraction: 0.88), value: store.selectedObjectID)
         }
+        .scrollIndicators(.hidden)
+        // 内容严格裁剪在面板内，上下渐变过渡，滚动不再穿模叠层
+        .mask {
+            LinearGradient(
+                gradient: Gradient(stops: [
+                    .init(color: .clear, location: 0),
+                    .init(color: .black, location: 0.035),
+                    .init(color: .black, location: 0.965),
+                    .init(color: .clear, location: 1)
+                ]),
+                startPoint: .top, endPoint: .bottom)
+        }
+        .clipShape(Rectangle())
         .liquidGlass(in: Rectangle())
     }
 
@@ -632,9 +695,9 @@ struct ContentView: View {
                 Label("新建空对象", systemImage: "plus.circle.fill")
                     .font(.subheadline.weight(.semibold))
                     .frame(maxWidth: .infinity, minHeight: 48)
-                    .liquidGlass(in: RoundedRectangle(cornerRadius: 15, style: .continuous),
-                                 tint: Color.accentColor, interactive: true)
-                    .foregroundStyle(Color.accentColor)
+                    .background(Color.accentColor,
+                                in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+                    .foregroundStyle(.white)
             }
             .buttonStyle(PressableStyle())
             Text("新建的是空对象，不会自动在固定位置生成方块；点底板或已有物体表面，你点的位置就是它的第一块。")
@@ -1005,11 +1068,19 @@ struct ContentView: View {
                 if store.sectionKind == .twoPoint {
                     sliderRow(title: "绕两点连线转角",
                               value: $store.sectionAngle, range: 0...180, step: 1,
-                              format: "%.0f°")
+                              format: "%.0f°", hapticTick: 15)
+                }
+                if store.sectionKind == .threePoint, store.pickedPoints.count >= 3 {
+                    sliderRow(title: "拖圆球绕另两点旋转",
+                              value: $store.sectionRotation, range: -180...180, step: 1,
+                              format: "%.0f°", hapticTick: 15)
+                    Text("也可直接在模型上拖粉色圆球旋转截面、拖橙色箭头平移（单击箭头翻转保留侧）；手柄停手 2.5 秒自动收起，触碰或 Pencil 悬停唤醒。")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
                 }
                 sliderRow(title: "截面平行移动",
                           value: $store.sectionOffset, range: -6...6, step: 0.05,
-                          format: "%+.2f")
+                          format: "%+.2f", hapticTick: 0.5)
                 sectionCommonControls
             case .axis:
                 Picker("平面方向", selection: $store.axisChoice) {
@@ -1022,7 +1093,10 @@ struct ContentView: View {
                 sliderRow(title: "平面位置",
                           value: $store.axisPosition,
                           range: 0...Double(max(store.gridSize, 10)), step: 0.25,
-                          format: "%.2f")
+                          format: "%.2f", hapticTick: 0.5)
+                sliderRow(title: "截面平行移动（拖箭头同步）",
+                          value: $store.sectionOffset, range: -6...6, step: 0.05,
+                          format: "%+.2f", hapticTick: 0.5)
                 sectionCommonControls
             }
         }
@@ -1090,7 +1164,7 @@ struct ContentView: View {
 
     private func sliderRow(title: String, value: Binding<Double>,
                            range: ClosedRange<Double>, step: Double,
-                           format: String) -> some View {
+                           format: String, hapticTick: Double? = nil) -> some View {
         VStack(spacing: 2) {
             HStack {
                 Text(title).font(.subheadline)
@@ -1100,8 +1174,23 @@ struct ContentView: View {
                     .foregroundStyle(Color(red: 1, green: 0.32, blue: 0.05))
             }
             Slider(value: value, in: range, step: step) { editing in
-                // 拖动中粗采样+节流同步保流畅，松手精细重算
-                if editing { store.beginContinuousDrag() } else { store.endContinuousDrag() }
+                // 拖动中粗采样+节流同步保流畅，松手精细重算；
+                // 拖截面滑杆同时唤醒手柄（停手 2.5 秒自动收起）
+                if editing {
+                    store.beginContinuousDrag()
+                    store.wakeSectionHandles()
+                } else {
+                    store.endContinuousDrag()
+                    store.wakeSectionHandles()
+                }
+            }
+            .onChange(of: value.wrappedValue) { newValue in
+                // 跨越刻度（15°/半格）吸附震动：Pencil Pro 笔身触觉 / iPhone impact
+                guard let hapticTick, store.continuousDragActive else { return }
+                let tick = (newValue / hapticTick).rounded()
+                if abs(newValue - tick * hapticTick) < step * 0.51 {
+                    Haptics.alignment()
+                }
             }
             .tint(Color(red: 1, green: 0.32, blue: 0.05))
                 .frame(minHeight: 40)
