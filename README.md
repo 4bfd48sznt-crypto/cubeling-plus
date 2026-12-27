@@ -1,4 +1,4 @@
-# 立方截面 CubelingPlus v8
+# 立方截面 CubelingPlus v9
 
 类似 Cubeling 的立方体搭建教育 app，SwiftUI + SceneKit 原生实现，无第三方依赖。
 iOS 16+，iPhone / iPad 通用（iPad 优先适配）。Bundle ID：`com.haoxiang.cubelingplus`
@@ -21,6 +21,10 @@ iOS 16+，iPhone / iPad 通用（iPad 优先适配）。Bundle ID：`com.haoxian
   截面橙红填充白描边，无阶梯锯齿、不用 shader）
 - **图形库**：12 种考公常见立体一键载入
 - **拍照生成**：相机/相册端侧分析轮廓明暗生成方块立体（近似，可手动修正）
+- **自动拼合求解**：给几个方块多面体，后台算出无重叠拼成长方体/
+  正方体的拼法（优先正方体、可选允许镜像，试错不展示，
+  只显示简洁等待），算好后逐个飞入正确位置；无完美解报空缺数，
+  结果可撤销，曲面体不参与
 - **拼合动画**：对象自动散开再逐个顺序拼回（前一个落位震动+停顿，
   下一个才出发；或手动保存分散起点），默认自动播放，
   可拖动进度条 scrub、调速度（0.25~2.5x）、暂停/重播
@@ -34,7 +38,7 @@ iOS 16+，iPhone / iPad 通用（iPad 优先适配）。Bundle ID：`com.haoxian
   沿弧拖动/点中心钮展开全部 10 个）；iPhone 用 impact 震动
 - 颜色调色板、撤销/重做、自动保存（v1 存档自动迁移）、平面图/三视图
 
-详见 V2-NOTES.md 至 V8-NOTES.md。
+详见 V2-NOTES.md 至 V9-NOTES.md。
 
 ## 打包
 - Codemagic：根目录 `codemagic.yaml`，工作流 iOS Unsigned IPA（Mac mini M2）
