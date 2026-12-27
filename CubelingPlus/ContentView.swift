@@ -75,7 +75,7 @@ struct PencilSqueezeCycle: ViewModifier {
     func body(content: Content) -> some View {
         if #available(iOS 18.0, *) {
             content.onPencilSqueeze { phase in
-                if phase == .ended { action() }
+                if case .ended = phase { action() }
             }
         } else {
             content
