@@ -324,8 +324,23 @@ final class StructureStore: ObservableObject {
     /// 用户手动保存的分散起点（可选；无则自动散开）
     @Published private(set) var capturedStartPoses: [UUID: ObjectPose] = [:]
     var hasCapturedStart: Bool { !capturedStartPoses.isEmpty }
-    /// 1 倍速下整段时长（秒）
-    let assemblyDuration: Double = 3.2
+    /// 1 倍速下整段时长（秒）：v7 逐个顺序拼合，总时长随对象数分配
+    /// （每件约 1.7 秒含落位停顿，上限约 9 秒防拖沓；单对象不变）
+    var assemblyDuration: Double {
+        let count = assemblyOrder.count
+        if count <= 1 { return 3.2 }
+        return min(9.0, max(3.2, Double(count) * 1.7))
+    }
+    /// 每件占其时间槽的飞行比例，其余为落位停顿（下一个才出发）
+    static let assemblyFlightFraction: Double = 0.85
+    /// 进度 p 时已落位的对象数（SceneKit 层落位震动用）
+    func assemblyLandedCount(progress: Double) -> Int {
+        let count = assemblyOrder.count
+        guard count > 1 else { return progress >= 1 ? count : 0 }
+        return (0..<count).filter {
+            progress * Double(count) >= Double($0) + Self.assemblyFlightFraction
+        }.count
+    }
 
     // MARK: 题卡
     @Published private(set) var cards: [SavedCard] = []
@@ -1213,7 +1228,7 @@ final class StructureStore: ObservableObject {
         assemblySession += 1
         mode = .view
         revision += 1
-        toast = "拼合动画播放中，可拖动进度、调速度；编辑已暂停"
+        toast = "拼合动画逐个顺序播放，可拖动进度、调速度；编辑已暂停"
     }
 
     func toggleAssemblyPlay() {
@@ -1250,15 +1265,21 @@ final class StructureStore: ObservableObject {
         toast = "已退出拼合演示"
     }
 
-    /// 某对象在演示进度 p 下的位姿（逐个错峰入场 + 缓入缓出，连贯丝滑）
+    /// 某对象在演示进度 p 下的位姿（v7 逐个顺序拼合：时间轴按对象数
+    /// 等分时间槽，前一个落位停顿后下一个才出发，不再三个同时；
+    /// 拖进度时各对象状态按顺序时间轴映射，单对象行为不变）
     func assemblyPose(objectID: UUID, progress: Double) -> ObjectPose? {
         guard let start = assemblyStartPoses[objectID],
               let end = assemblyEndPoses[objectID] else { return nil }
         let index = assemblyOrder.firstIndex(of: objectID) ?? 0
         let count = max(assemblyOrder.count, 1)
-        let stagger = count > 1 ? min(0.09, 0.45 / Double(count)) : 0
-        let span = 1 - stagger * Double(count - 1)
-        let local = min(1, max(0, (progress - stagger * Double(index)) / max(span, 0.1)))
+        let local: Double
+        if count == 1 {
+            local = min(1, max(0, progress))
+        } else {
+            local = min(1, max(0, (progress * Double(count) - Double(index))
+                                   / Self.assemblyFlightFraction))
+        }
         // easeInOutCubic
         let eased = local < 0.5
             ? 4 * local * local * local
