@@ -631,7 +631,9 @@ struct ContentView: View {
 
     private var controlPanel: some View {
         ScrollView {
-            VStack(spacing: 14) {
+            // v9.1：懒加载面板卡片，首帧只构建可见部分，
+            // 避免 iPad 启动时全卡片+SceneKit 同步叠加触发看门狗
+            LazyVStack(spacing: 14) {
                 HStack {
                     Text("控制面板").font(.headline)
                     Spacer()
