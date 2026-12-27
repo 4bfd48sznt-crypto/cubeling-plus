@@ -1,4 +1,4 @@
-# 立方截面 CubelingPlus v5
+# 立方截面 CubelingPlus v6
 
 类似 Cubeling 的立方体搭建教育 app，SwiftUI + SceneKit 原生实现，无第三方依赖。
 iOS 16+，iPhone / iPad 通用（iPad 优先适配）。Bundle ID：`com.haoxiang.cubelingplus`
@@ -23,9 +23,14 @@ iOS 16+，iPhone / iPad 通用（iPad 优先适配）。Bundle ID：`com.haoxian
   可拖动进度条 scrub、调速度（0.25~2.5x）、暂停/重播
 - **正对截面视角**：一键相机平滑转到截面法向，看真实截面形状不畸变
 - **题卡**：保存立体+截面+相机视角，可命名/标注来源，打开恢复、改名、删除
+- **截面 gizmo 直接拖**：三点定面后拖粉色圆球绕另两点旋转截面（15°/轴对齐吸附）、
+  拖截面中心橙色箭头沿法线平移（单击翻转保留侧），与控制台滑杆双向同步；
+  手柄停手 2.5 秒自动收起不挡看图，触碰/Pencil 悬停唤醒
+- **Apple Pencil Pro**：吸附/形状变化笔身触觉反馈（iPadOS 18+）、悬停预览落点、
+  捏合笔身切换模式；iPhone 用 impact 震动
 - 颜色调色板、撤销/重做、自动保存（v1 存档自动迁移）、平面图/三视图
 
-详见 V2-NOTES.md、V3-NOTES.md、V4-NOTES.md 与 V5-NOTES.md。
+详见 V2-NOTES.md、V3-NOTES.md、V4-NOTES.md、V5-NOTES.md 与 V6-NOTES.md。
 
 ## 打包
 - Codemagic：根目录 `codemagic.yaml`，工作流 iOS Unsigned IPA（Mac mini M2）
