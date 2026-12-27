@@ -206,7 +206,7 @@ struct CubeSceneView: UIViewRepresentable {
         }
         static let sectionEdgeGeometry: SCNGeometry = makeEdges(color: Palette.pickMarker)
 
-        enum Style { case normal, selected, ghost }
+        enum Style { case normal, selected, ghost, cut }
 
         private static func makeBox(color: Int, style: Style) -> SCNBox {
             // 边长 0.99 + 倒角 0.02：几乎无缝贴合，棱边仍能接住高光
@@ -217,7 +217,7 @@ struct CubeSceneView: UIViewRepresentable {
             mat.specular.contents = UIColor.white.withAlphaComponent(0.35)
             mat.shininess = 0.4
             switch style {
-            case .normal:
+            case .normal, .cut:
                 break
             case .selected:
                 mat.emission.contents = Palette.uiColor(color).withAlphaComponent(0.28)
@@ -285,6 +285,42 @@ struct CubeSceneView: UIViewRepresentable {
         private static var curvedGeometryCache: [String: SCNGeometry] = [:]
         private static var curvedOutlineCache: [String: SCNGeometry] = [:]
         private static var curvedMaterialCache: [String: SCNMaterial] = [:]
+        /// 带截面裁剪 shader 的材质（被切曲面体实体 + 其轮廓线），
+        /// 截面平面变化时统一更新 clipPlane uniform
+        private static var clipMaterials: [SCNMaterial] = []
+
+        /// fragment 裁剪：世界坐标在截面前方（n·p-d>0）的片元丢弃。
+        /// geometry 阶段算有符号距离 varying，fragment 丢弃；
+        /// clipPlane=(n.x,n.y,n.z,d)，默认 d 极大=不裁剪。
+        static func applyClipShader(to mat: SCNMaterial) {
+            mat.shaderModifiers = [
+                .geometry: """
+                varying float vClipDist;
+                uniform vec4 clipPlane;
+                #pragma body
+                vec4 clipWorldPos = u_modelTransform * vec4(_geometry.position, 1.0);
+                vClipDist = dot(clipWorldPos.xyz, clipPlane.xyz) - clipPlane.w;
+                """,
+                .fragment: """
+                varying float vClipDist;
+                #pragma body
+                if (vClipDist > 0.002) { discard_fragment(); }
+                """
+            ]
+            mat.setValue(NSValue(scnVector4: SCNVector4(0, 1, 0, 1e6)),
+                         forKey: "clipPlane")
+            clipMaterials.append(mat)
+        }
+
+        static func updateClipPlane(normal: Vec3, d: Double) {
+            let value = NSValue(scnVector4: SCNVector4(Float(normal.x),
+                                                       Float(normal.y),
+                                                       Float(normal.z),
+                                                       Float(d)))
+            for mat in clipMaterials {
+                mat.setValue(value, forKey: "clipPlane")
+            }
+        }
 
         static func curvedMaterial(color: Int, style: Style) -> SCNMaterial {
             let cacheKey = "\(color)|\(style)"
@@ -310,6 +346,10 @@ struct CubeSceneView: UIViewRepresentable {
                 mat.isDoubleSided = true
                 mat.writesToDepthBuffer = false
                 mat.lightingModel = .constant
+            case .cut:
+                // v7：被切曲面体保持自身实体色，shader 按截面平面裁掉
+                // 前方部分——后方实体 + 橙红截面面，不再整只半透明糊住
+                applyClipShader(to: mat)
             }
             return mat
         }
@@ -327,16 +367,18 @@ struct CubeSceneView: UIViewRepresentable {
         }
 
         /// 曲面体轮廓线（带线色缓存版）
-        static func curvedOutlineGeometry(spec: CurvedSpec, lineColor: UIColor) -> SCNGeometry {
+        static func curvedOutlineGeometry(spec: CurvedSpec, lineColor: UIColor,
+                                          clipped: Bool = false) -> SCNGeometry {
             var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
             lineColor.getRed(&r, green: &g, blue: &b, alpha: &a)
-            let cacheKey = "\(spec.kind.rawValue)|\(spec.radius)|\(spec.secondaryRadius)|\(spec.height)|\(r)|\(g)|\(b)"
+            let cacheKey = "\(spec.kind.rawValue)|\(spec.radius)|\(spec.secondaryRadius)|\(spec.height)|\(r)|\(g)|\(b)|\(clipped)"
             if let cached = curvedOutlineCache[cacheKey] { return cached }
             if curvedOutlineCache.count > 96 { curvedOutlineCache.removeAll() }
             let geometry = makeCurvedOutlineGeometry(spec: spec)
             let lineMat = SCNMaterial()
             lineMat.diffuse.contents = lineColor
             lineMat.lightingModel = .constant
+            if clipped { applyClipShader(to: lineMat) }
             geometry.materials = [lineMat]
             curvedOutlineCache[cacheKey] = geometry
             return geometry
@@ -548,6 +590,9 @@ struct CubeSceneView: UIViewRepresentable {
         private var lastCameraCaptureRequest: Int = 0
         private var lastCameraRestoreRequest: Int = 0
         private var lastAssemblySession: Int = 0
+        /// 逐个拼合已落位计数（落位震动/脉冲只触发一次，scrub 回退重置）
+        private var assemblyLandedSeen: Int = 0
+        private var lastAssemblyProgressSeen: Double = 0
         private var displayLink: CADisplayLink?
         private var lastFrameTimestamp: CFTimeInterval = 0
         private var internalProgress: Double = 0
@@ -619,6 +664,8 @@ struct CubeSceneView: UIViewRepresentable {
             if store.assemblyActive {
                 if lastAssemblySession != store.assemblySession {
                     lastAssemblySession = store.assemblySession
+                    assemblyLandedSeen = 0
+                    lastAssemblyProgressSeen = 0
                     internalProgress = store.assemblyProgress
                     lastWrittenProgress = store.assemblyProgress
                     applyAssemblyProgress(internalProgress)
@@ -742,8 +789,28 @@ struct CubeSceneView: UIViewRepresentable {
             }
         }
 
-        /// 按进度插值所有对象节点位姿（方块与曲面体同路）
+        /// 按进度插值所有对象节点位姿（方块与曲面体同路，逐个顺序）
         func applyAssemblyProgress(_ progress: Double) {
+            // 落位反馈：播放中每件落位轻震 + 轻微缩放脉冲；
+            // scrub 回退时重置计数，重新播放到该件再触发
+            let landed = store.assemblyLandedCount(progress: progress)
+            if progress < lastAssemblyProgressSeen - 0.001 {
+                assemblyLandedSeen = landed
+            } else if store.assemblyPlaying, landed > assemblyLandedSeen {
+                Haptics.alignment()
+                if landed - 1 < store.assemblyOrder.count,
+                   let node = objectNodes[store.assemblyOrder[landed - 1]] {
+                    node.removeAction(forKey: "assembly-land")
+                    let pulse = SCNAction.sequence([
+                        SCNAction.scale(to: 1.045, duration: 0.09),
+                        SCNAction.scale(to: 1.0, duration: 0.16)
+                    ])
+                    pulse.timingMode = .easeOut
+                    node.runAction(pulse, forKey: "assembly-land")
+                }
+                assemblyLandedSeen = landed
+            }
+            lastAssemblyProgressSeen = progress
             for object in store.objects {
                 guard let node = objectNodes[object.id],
                       let pose = store.assemblyPose(objectID: object.id, progress: progress)
@@ -1095,9 +1162,13 @@ struct CubeSceneView: UIViewRepresentable {
                     case .behind:
                         style = isSelected ? .selected : .normal
                         styleName = isSelected ? "sel" : "nor"
-                    case .front, .cut:
+                    case .front:
                         style = .ghost
                         styleName = "gho"
+                    case .cut:
+                        // 实体色 + shader 裁前方（v7），不再整只 ghost
+                        style = .cut
+                        styleName = "cut"
                     }
                     let fingerprint = "\(spec.kind.rawValue)|\(spec.radius)|\(spec.secondaryRadius)|\(spec.height)|\(color)|\(styleName)|\(cls == .cut)"
                     let node: SCNNode
@@ -1131,7 +1202,8 @@ struct CubeSceneView: UIViewRepresentable {
                                 spec: spec,
                                 lineColor: cls == .cut
                                     ? Palette.pickMarker
-                                    : Palette.uiColor(color).darker(by: 0.3))
+                                    : Palette.uiColor(color).darker(by: 0.3),
+                                clipped: cls == .cut)
                             let edgeNode = SCNNode(geometry: outline)
                             edgeNode.name = "curved-edge"
                             edgeNode.renderingOrder = 6
@@ -1329,20 +1401,22 @@ struct CubeSceneView: UIViewRepresentable {
                 }
             }
 
-            // 曲面体截面填充（采样逼近真实交集，含管道环形内孔/圆环双区域）；
-            // 滑杆拖动中粗采样保流畅，松手后精细重算
+            // 被切曲面体实体裁剪平面与截面同步
+            SharedAssets.updateClipPlane(normal: plane.normal, d: plane.d)
+            // 曲面体截面填充（v7 解析光滑轮廓三角化，含管道环形内孔/
+            // 圆环双区域）；拖动中边界段数减半保流畅，松手精细重算
             for cut in cutCurved {
-                let result = CurvedSectionMath.sectionFill(spec: cut.spec, center: cut.center,
+                let result = CurvedSectionMath.sectionMesh(spec: cut.spec, center: cut.center,
                                                            rotation: cut.rotation,
                                                            plane: plane,
                                                            coarse: store.continuousDragActive)
-                for quad in result.quads where quad.count == 4 {
+                for tri in result.triangles where tri.count == 3 {
                     let base = Int32(fillVertices.count)
-                    for point in quad {
+                    for point in tri {
                         fillVertices.append(point.scn)
                         fillNormals.append(plane.normal.scn)
                     }
-                    fillIndices += [base, base + 1, base + 2, base, base + 2, base + 3]
+                    fillIndices += [base, base + 1, base + 2]
                 }
                 for (a, b) in result.boundary {
                     let obase = Int32(outlineVertices.count)
