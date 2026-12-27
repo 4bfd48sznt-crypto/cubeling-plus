@@ -1440,6 +1440,61 @@ struct ContentView: View {
                  : "播放时各对象自动散开再连贯拼回当前位姿，默认自动播放，可拖动进度、调速度。也可以先摆好分散状态点「保存分散起点」，再拼好播放。")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
+
+            Divider()
+
+            // 自动拼合求解（v9）：后台算拼法，不展示试错过程，
+            // 算出后逐个飞入正确位置
+            if store.solverRunning {
+                HStack(spacing: 10) {
+                    ProgressView()
+                    Text("正在计算拼法…")
+                        .font(.subheadline.weight(.semibold))
+                    Spacer()
+                    Button {
+                        store.cancelAutoAssemblySolve(); Haptics.tap()
+                    } label: {
+                        Text("取消")
+                            .font(.subheadline.weight(.semibold))
+                            .padding(.horizontal, 14)
+                            .frame(minHeight: 40)
+                            .background(Color.primary.opacity(0.07),
+                                        in: Capsule())
+                    }
+                    .buttonStyle(PressableStyle())
+                }
+                .frame(minHeight: 50)
+            } else {
+                Button {
+                    tab = .scene3D
+                    store.startAutoAssemblySolve()
+                    Haptics.tap()
+                } label: {
+                    Label("自动拼合求解", systemImage: "wand.and.stars")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity, minHeight: 50)
+                        .background(Color.orange,
+                                    in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+                        .foregroundStyle(.white)
+                }
+                .buttonStyle(PressableStyle())
+            }
+            Toggle(isOn: $store.solverPreferCube) {
+                Text("优先拼成正方体").font(.subheadline)
+            }
+            .disabled(store.solverRunning)
+            Toggle(isOn: $store.solverAllowMirror) {
+                Text("允许镜像翻转").font(.subheadline)
+            }
+            .disabled(store.solverRunning)
+            if !store.solverResultText.isEmpty {
+                Label(store.solverResultText, systemImage: "checkmark.seal.fill")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Color.orange)
+            }
+            Text("给几个方块多面体，自动算出无重叠拼成长方体/正方体的拼法，算好后逐个飞入正确位置；曲面体不参与。结果可撤销。")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
         }
     }
 
